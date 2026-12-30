@@ -1026,7 +1026,7 @@ void draw_query_popup(GameState* game) {
     /* Type */
     sprintf(buf, "Type: %s", get_tile_name(t->type));
     draw_text(px + 10, line_y, buf, COLOR_YELLOW);
-    line_y += 14;
+    line_y += 16;
 
     if (is_zone)
         evaluate_zone(game, cx - t->development % 3, cy - t->development / 3, &ev);
@@ -1037,32 +1037,32 @@ void draw_query_popup(GameState* game) {
         unsigned char d = t->density < 3 ? t->density : 0;
         sprintf(buf, "Density: %s", den_names[d]);
         draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
-        line_y += 14;
+        line_y += 16;
 
         sprintf(buf, "Zone pop: %d/9 tiles", ev.pop_count);
         draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
-        line_y += 14;
+        line_y += 16;
 
         if (t->type == TILE_RESIDENTIAL) {
             sprintf(buf, "Residents: ~%u", ZONE_RESIDENTS(ev.pop_count));
             draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
-            line_y += 14;
+            line_y += 16;
         }
 
         sprintf(buf, "RCI demand: R%+d C%+d I%+d",
                 game->rci_demand[0], game->rci_demand[1], game->rci_demand[2]);
         draw_text(px + 10, line_y, buf, COLOR_LIGHT_CYAN);
-        line_y += 14;
+        line_y += 16;
     }
 
     /* Power / pollution / crime */
     sprintf(buf, "Power: %s", t->power ? "Yes" : "No");
     draw_text(px + 10, line_y, buf, t->power ? COLOR_LIGHT_GREEN : COLOR_LIGHT_RED);
-    line_y += 14;
+    line_y += 16;
 
     sprintf(buf, "Pollution: %u  Crime: %u", t->pollution, t->crime);
     draw_text(px + 10, line_y, buf, COLOR_LIGHT_GRAY);
-    line_y += 14;
+    line_y += 16;
 
     if (is_zone) {
         sprintf(buf, "Road access: %s", ev.has_road ? "Yes" : "No");
@@ -1115,7 +1115,7 @@ void draw_debug_query(GameState* game) {
     draw_text(4, y, buf, game->rci_demand[0] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (norm_r == 0) {
-        draw_text(20, y, "No residents yet, bootstrap giving free demand", COLOR_YELLOW);
+        draw_text(20, y, "No residents yet: settlers are waiting", COLOR_YELLOW);
     } else if (v.employment < 80) {
         draw_text(20, y, "Not enough jobs! Build more C/I zones", COLOR_LIGHT_RED);
     } else if (v.tax_bonus < -50) {
@@ -1133,7 +1133,7 @@ void draw_debug_query(GameState* game) {
     draw_text(4, y, buf, game->rci_demand[1] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (cp == 0 && norm_r > 0) {
-        draw_text(20, y, "No shops yet, bootstrap giving free demand", COLOR_YELLOW);
+        draw_text(20, y, "No shops yet: first ones are in demand", COLOR_YELLOW);
     } else if (norm_r == 0) {
         draw_text(20, y, "No residents = no shoppers", COLOR_LIGHT_RED);
     } else if (v.ratio[1] < 100) {
@@ -1151,7 +1151,7 @@ void draw_debug_query(GameState* game) {
     draw_text(4, y, buf, game->rci_demand[2] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (ip == 0 && norm_r > 0) {
-        draw_text(20, y, "No industry yet, bootstrap giving free demand", COLOR_YELLOW);
+        draw_text(20, y, "No industry yet: first ones are in demand", COLOR_YELLOW);
     } else if (v.labor < 50) {
         draw_text(20, y, "Not enough workers! Build more R zones", COLOR_LIGHT_RED);
     } else if (v.ratio[2] < 100) {
@@ -1246,35 +1246,35 @@ void draw_help_screen(void) {
     /* Building legend - left column */
     y = 30;
     draw_text(20, y, "BUILDINGS:", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_YELLOW);
     draw_text(38, y, "R - Residential $100", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_LIGHT_BLUE);
     draw_text(38, y, "C - Commercial  $150", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_BROWN);
     draw_text(38, y, "I - Industrial  $200", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_DARK_GRAY);
     draw_text(38, y, "D - Road        $10", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_LIGHT_GREEN);
     draw_text(38, y, "P - Park        $50", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_BROWN);
     draw_text(38, y, "T - Rail        $20", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_LIGHT_GRAY);
     draw_text(38, y, "L - Power Line  $5", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(20, y + 2, 12, 12, COLOR_RED);
     draw_text(38, y, "B - Bulldozer   $1", COLOR_WHITE);
@@ -1282,39 +1282,39 @@ void draw_help_screen(void) {
     /* Infrastructure - right column */
     y = 30;
     draw_text(340, y, "SERVICES:", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_LIGHT_RED);
     draw_text(358, y, "G - Power Plant $5000", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_LIGHT_CYAN);
     draw_text(358, y, "W - Water Pump  $2000", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_CYAN);
     draw_text(358, y, "F - Police      $500", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_RED);
     draw_text(358, y, "E - Fire Stn    $500", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_WHITE);
-    draw_text(358, y, "O - Hospital    $1000", COLOR_LIGHT_GRAY);
-    y += 20;
+    draw_text(358, y, "O - Hospital    $1000", COLOR_WHITE);
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_MAGENTA);
     draw_text(358, y, "S - School      $800", COLOR_WHITE);
-    y += 20;
+    y += 18;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_LIGHT_GRAY);
     draw_text(358, y, "A - Airport     $10000", COLOR_WHITE);
 
     /* Controls */
-    y = 195;
+    y = 202;
     draw_text(20, y, "CONTROLS:", COLOR_YELLOW);
-    y += 20;
+    y += 18;
     draw_text(20, y, "Arrows - Move cursor", COLOR_WHITE);
     y += 18;
     draw_text(20, y, "Space  - Place tile", COLOR_WHITE);
@@ -1327,11 +1327,11 @@ void draw_help_screen(void) {
     y += 18;
     draw_text(20, y, "ESC - Menu / Back", COLOR_WHITE);
     y += 18;
-    draw_text(20, y, "Ctrl+Q - Quit", COLOR_WHITE);
-    draw_text(340, 215, "+/-  - Zoom", COLOR_WHITE);
-    draw_text(340, 233, "?    - Query a tile", COLOR_WHITE);
-    draw_text(340, 251, "R/C/I again - Density", COLOR_WHITE);
-    draw_text(340, 269, "F5   - City budget", COLOR_WHITE);
+    draw_text(340, 292, "Ctrl+Q - Quit", COLOR_WHITE);
+    draw_text(340, 220, "+/-  - Zoom", COLOR_WHITE);
+    draw_text(340, 238, "?    - Query a tile", COLOR_WHITE);
+    draw_text(340, 256, "R/C/I again - Density", COLOR_WHITE);
+    draw_text(340, 274, "F5   - City budget", COLOR_WHITE);
 
     /* Bottom prompt */
     draw_text(160, 330, "Press ESC or F1 to return", COLOR_YELLOW);
@@ -1656,13 +1656,13 @@ void draw_difficulty_screen(void) {
     draw_text(220, 60, "SELECT DIFFICULTY", COLOR_YELLOW);
 
     draw_text(220, 140, "1. Easy", COLOR_LIGHT_GREEN);
-    draw_text(260, 160, "More tax revenue", COLOR_LIGHT_GRAY);
+    draw_text(260, 160, "$50000, more tax revenue", COLOR_LIGHT_GRAY);
 
     draw_text(220, 200, "2. Medium", COLOR_WHITE);
-    draw_text(260, 220, "Standard gameplay", COLOR_LIGHT_GRAY);
+    draw_text(260, 220, "$30000, standard gameplay", COLOR_LIGHT_GRAY);
 
     draw_text(220, 260, "3. Hard", COLOR_LIGHT_RED);
-    draw_text(260, 280, "Less tax revenue", COLOR_LIGHT_GRAY);
+    draw_text(260, 280, "$15000, less tax revenue", COLOR_LIGHT_GRAY);
 
     draw_text(200, 320, "Press 1, 2 or 3 to choose", COLOR_LIGHT_GREEN);
 }
@@ -1864,9 +1864,9 @@ void draw_menu_bar(GameState* game) {
         menu_bar_drawn = highlight;
     }
 
-    draw_demand(F_DEMAND_R, 416, 'R', game->rci_demand[0], COLOR_GREEN);
-    draw_demand(F_DEMAND_C, 490, 'C', game->rci_demand[1], COLOR_BLUE);
-    draw_demand(F_DEMAND_I, 564, 'I', game->rci_demand[2], COLOR_BROWN);
+    draw_demand(F_DEMAND_R, 404, 'R', game->rci_demand[0], COLOR_GREEN);
+    draw_demand(F_DEMAND_C, 482, 'C', game->rci_demand[1], COLOR_BLUE);
+    draw_demand(F_DEMAND_I, 560, 'I', game->rci_demand[2], COLOR_BROWN);
 }
 
 #define DROP_WIDTH 210

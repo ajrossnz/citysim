@@ -1,5 +1,7 @@
 # CitySim Technical Specification
 
+> **Note:** this document describes an early version (64x64 map, no saves). See `CLAUDE.md` and the comments in the source for the current design.
+
 ## Architecture Overview
 
 CitySim is a tile-based city simulation game written in C for the DOS platform, specifically targeting 386 processors with EGA graphics capability.

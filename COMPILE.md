@@ -35,18 +35,18 @@ wmake
 
 #### Manual Compilation (if needed)
 ```bash
-wcc386 -bt=dos -6r -fp6 -ox -s -w4 -e25 main.c
-wcc386 -bt=dos -6r -fp6 -ox -s -w4 -e25 graphics.c
-wcc386 -bt=dos -6r -fp6 -ox -s -w4 -e25 game.c
+wcc386 -bt=dos -3r -fp3 -ox -ot -s -w4 -e25 main.c
+wcc386 -bt=dos -3r -fp3 -ox -ot -s -w4 -e25 graphics.c
+wcc386 -bt=dos -3r -fp3 -ox -ot -s -w4 -e25 game.c
 wlink system dos4g name citysim file {main.obj graphics.obj game.obj}
 ```
 
 ### Compiler Flags Explained
 
 - `-bt=dos` : Build target is DOS
-- `-6r` : Generate 386 instructions with register-based calling
-- `-fp6` : Generate 387 floating-point code (inline)
-- `-ox` : Maximum optimisation
+- `-3r` : Tune for the 386, with register-based calling
+- `-fp3` : Generate 387 floating-point code (inline)
+- `-ox -ot` : Maximum optimisation, favouring speed over size
 - `-s` : Disable stack checking for speed
 - `-w4` : Warning level 4 (high)
 - `-e25` : Set error limit to 25

@@ -657,12 +657,12 @@ static void spread(unsigned char *field, int cx, int cy,
                    int strength, int radius, int sign) {
     static int effect[EFFECT_RADIUS];
     static int last_strength = -1, last_radius = -1;
-    int d, dx, dy;
+    int dx, dy;
 
     /* Most calls come in long runs for the same kind of tile */
     if (strength != last_strength || radius != last_radius) {
-        for (d = 0; d < radius; d++)
-            effect[d] = strength - strength * d / radius;
+        for (dx = 0; dx < radius; dx++)
+            effect[dx] = strength - strength * dx / radius;
         last_strength = strength;
         last_radius = radius;
     }
@@ -673,23 +673,20 @@ static void spread(unsigned char *field, int cx, int cy,
         for (dy = 1 - radius; dy < radius; dy++) {
             int drop = dy < 0 ? -dy : dy;
             int reach = radius - 1 - drop;
-            const int *e = effect + radius - 1;
+            int d = radius - 1, step = -1;
             unsigned char *p = field + ((cy + dy) * MAP_WIDTH + cx - reach) * sizeof(Tile);
-            int n = reach;
-            if (sign > 0) {
-                for (; n >= 0; n--, e--, p += sizeof(Tile)) {
-                    int v = *p + *e;
+            int n;
+            /* Distance falls to drop at the centre column, then rises */
+            for (n = 2 * reach + 1; n > 0; n--, p += sizeof(Tile)) {
+                int v = effect[d];
+                if (sign > 0) {
+                    v += *p;
                     *p = (unsigned char)(v > 255 ? 255 : v);
+                } else if (*p) {
+                    *p = (unsigned char)(*p > v ? *p - v : 0);
                 }
-                for (e += 2, n = reach; n > 0; n--, e++, p += sizeof(Tile)) {
-                    int v = *p + *e;
-                    *p = (unsigned char)(v > 255 ? 255 : v);
-                }
-            } else {
-                for (; n >= 0; n--, e--, p += sizeof(Tile))
-                    if (*p) *p = (unsigned char)(*p > *e ? *p - *e : 0);
-                for (e += 2, n = reach; n > 0; n--, e++, p += sizeof(Tile))
-                    if (*p) *p = (unsigned char)(*p > *e ? *p - *e : 0);
+                if (d == drop) step = 1;
+                d += step;
             }
         }
         return;
@@ -858,10 +855,15 @@ void compute_valves(const GameState* game, Valves* v) {
     v->labor = jobs > 0 ? res * 100 / jobs : 100;
     if (v->labor > 130) v->labor = 130;
 
-    v->ratio[0] = res > 0 ? v->employment + 2 : 130;
+    /* Each sector has a minimum size (in cells) so that a village can start.
+     * "want" is the projected size x 100. */
+    want = jobs * 100 + res * 2;
+    if (want < 900) want = 900;
+    v->ratio[0] = res > 0 ? want / res : 200;
 
     want = res * 100 / 3;
     if (v->labor < 100) want = want * v->labor / 100;
+    if (want < 300 && res > 0) want = 300;
     v->ratio[1] = com > 0 ? want / com : want;
 
     want = ind * v->labor *
@@ -982,14 +984,6 @@ void update_buildings(GameState* game) {
     for (i = 0; i < 3; i++)
         game->rci_demand[i] += (v.target[i] - game->rci_demand[i]) / 4;
 
-    /* Give a new city a push until each sector exists */
-    if (game->r_pop < 9 && game->c_pop + game->i_pop == 0 && game->rci_demand[0] < 300)
-        game->rci_demand[0] = 300;
-    if (game->r_pop > 0 && game->c_pop == 0 && game->rci_demand[1] < 200)
-        game->rci_demand[1] = 200;
-    if (game->r_pop > 0 && game->i_pop == 0 && game->rci_demand[2] < 200)
-        game->rci_demand[2] = 200;
-
     /* Each zone is looked at every fourth hour on average */
     for (i = 0; i < num_zones; i++) {
         int x, y;
@@ -1058,8 +1052,8 @@ static void collect_taxes(GameState *game) {
     if (cells) land_value += density_total * 5 / cells;
     tax_carry += (long)(game->population * land_value / 120) * game->city_tax *
                  level_x10[game->difficulty < 3 ? game->difficulty : 1];
-    tax = tax_carry / 1000;
-    tax_carry -= tax * 1000;
+    tax = tax_carry / 500;
+    tax_carry -= tax * 500;
     game->funds += tax;
     game->this_year[ACC_TAX] += tax;
 }

@@ -54,10 +54,22 @@ dosbox dos4gw citysim.exe
 | I         | Select Industrial ($200)  |
 | D         | Select Road ($10)         |
 | P         | Select Park ($50)         |
+| T / L     | Rail ($20) / Power line ($5) |
+| G / W     | Power plant ($5000) / Water pump ($2000) |
+| F / E     | Police / Fire station ($500 each) |
+| O / S     | Hospital ($1000) / School ($800) |
+| A         | Airport ($10000)          |
+| B         | Bulldozer ($1)            |
+| + / -     | Zoom in / out             |
+| ?         | Query mode (Space or click shows a tile) |
 | H         | View nearest citizen      |
 | Z         | View random citizen       |
-| F1        | Help screen               |
-| ESC       | Quit game                 |
+| F1 / F5   | Help / City budget        |
+| ESC       | Open the menu             |
+| Ctrl+Q    | Quit game                 |
+
+Press R, C or I again to change density. The mouse works for the menus, for
+moving the cursor and for building.
 
 ### Human View
 
@@ -68,20 +80,24 @@ dosbox dos4gw citysim.exe
 
 ## Status Bar
 
-The bottom of the screen shows:
-
-- **$** (yellow) - Current funds
-- **POP:** (white) - Population count
-- **DAY:** (cyan) - Current day number
-- **Time** (cyan) - Current hour (HH:00)
-- **TOOL:** (green) - Currently selected building type
-- **Coordinates** (grey) - Cursor position on the map
+The bottom of the screen shows funds, population, date and time, and the
+selected tool. The menu bar shows the demand for Residential, Commercial and
+Industrial zones.
 
 ## Gameplay
 
 ### Getting Started
 
-You begin with $50,000, a power plant, a water pump, some roads, and a few starter zones. Power plants and water pumps provide services within a 5-tile radius. Residential zones with both power and water will attract citizens.
+You begin with an empty landscape and $50,000 (easy), $30,000 (medium) or
+$15,000 (hard). Build a power plant, then zones that touch a road and are
+connected to power by lines or by neighbouring buildings.
+
+- **Residents** need jobs, clean air and low crime.
+- **Shops** need about three residential zones each.
+- **Industry** needs workers, and pollutes. Keep it away from homes.
+- **Services**: a hospital, school or fire station serves 10,000 residents when
+  fully funded. Police reduce crime nearby. Water pumps make nearby homes more
+  attractive. Parks and woods clean the air.
 
 ### Building Costs
 
@@ -101,12 +117,24 @@ You begin with $50,000, a power plant, a water pump, some roads, and a few start
 
 ### Economy
 
-- Tax collection: $5 per citizen per day (collected at midnight)
-- Build wisely to maintain positive cash flow
+- Tax is collected daily, and depends on population, density, tax rate and difficulty
+- Running costs are billed monthly: police and fire $100, hospital $150, school $120
+  (scaled by their funding), and $1 per road or rail tile
+- The budget screen (F5) shows totals for this year and last year
 
 ### Human Simulation
 
 Citizens follow daily routines (sleeping, eating, commuting, working, leisure) and have stats (happiness, health, wealth, education) affected by city services and conditions.
+
+## Tests
+
+```bash
+# Simulation, saves and economy, natively (needs 32-bit gcc support)
+gcc -m32 -std=gnu89 -Itests/host tests/sim.c -o sim && ./sim
+```
+
+`tests/bench.c` times the hot paths under DOS and dumps the screen, and
+`tests/play.c` plays the real game from a script. See the comments in each.
 
 ## Architecture
 
@@ -120,9 +148,9 @@ Citizens follow daily routines (sleeping, eating, commuting, working, leisure) a
 ### Technical Details
 
 - EGA mode 0x10: 640x350, 16 colours, 4 bit planes
-- 16x16 pixel tiles, 40x21 visible tile viewport
-- 64x64 tile map, up to 256 citizens, 512 buildings
-- 20 FPS target (50ms frame delay)
+- 16x16 pixel tiles, 40x19 visible tile viewport
+- 512x512 tile map, up to 256 citizens
+- Up to 18.2 frames per second, paced by the BIOS timer
 - Direct video memory writes at 0xA0000
 - Built with Open Watcom for DOS4GW protected mode
 
@@ -130,7 +158,7 @@ Citizens follow daily routines (sleeping, eating, commuting, working, leisure) a
 
 - No sound
 - Simple direct-line pathfinding (no A*)
-- Service buildings (police, fire, hospital, school) are placeable but have no gameplay mechanics yet
+- Airports have no gameplay effect yet, and there are no bridges over rivers
 
 ## Licence
 GNU GPL v2

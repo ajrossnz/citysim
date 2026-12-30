@@ -602,10 +602,28 @@ static void picker_confirm(void)
 /* Save / Load / Export                                                */
 /* ------------------------------------------------------------------ */
 
+/* Names become C identifiers in the header, so they must be unique */
+static void make_names_unique(void)
+{
+    int i, j, n;
+    for (i = 1; i < main_tile_count; i++) {
+        char base[MAX_TILE_NAME - 8];
+        snprintf(base, sizeof(base), "%.*s", (int)sizeof(base) - 1, tiles[i].name);
+        for (n = 2, j = 0; j < i; j++) {
+            if (strcmp(tiles[i].name, tiles[j].name) == 0) {
+                snprintf(tiles[i].name, MAX_TILE_NAME, "%s_%d", base, n++ % 10000);
+                j = -1;     /* check the new name from the start */
+            }
+        }
+    }
+}
+
 static void save_project(void)
 {
     FILE *f;
     int i, x, y;
+
+    make_names_unique();
 
     f = fopen(project_file, "w");
     if (!f) {
