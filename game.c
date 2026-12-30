@@ -308,6 +308,8 @@ void init_game(GameState* game) {
     game->auto_budget = 1;
     game->show_newspaper = 1;
     game->last_year_day = 0;
+    game->last_month_idx = 1900 * 12;  /* Jan 1900 */
+    game->last_news_filler = 0;
     game->cursor_x = 256;
     game->cursor_y = 256;
 
@@ -877,7 +879,9 @@ void update_buildings(GameState* game) {
         for (x = 0; x < MAP_WIDTH; x++) {
             if (game->map[y][x].type == TILE_GRASS) continue;
             if (game->map[y][x].development == 0 &&
-                game->map[y][x].population > 0) {
+                (game->map[y][x].type == TILE_RESIDENTIAL ||
+                 game->map[y][x].type == TILE_COMMERCIAL ||
+                 game->map[y][x].type == TILE_INDUSTRIAL)) {
                 int r, c;
                 unsigned int cnt = 0;
                 if (y + 2 < MAP_HEIGHT && x + 2 < MAP_WIDTH) {
@@ -1062,11 +1066,12 @@ void update_buildings(GameState* game) {
             has_road = zone_has_road_access(game, x, y);
 
             if (ztype == TILE_RESIDENTIAL) {
-                /* Land value: base 100, +30 per density level, minus pollution.
+                /* Land value: base 150, +30 per density level, minus pollution.
                  * Scaled ×32 and capped at 6000, then centred around 0.
-                 * At density 0 with no pollution: (100)*32=3200 → local_eval=200
-                 * This allows early-game growth while rewarding higher density. */
-                int lv = 100 + (int)game->map[y][x].density * 30;
+                 * At density 0 with no pollution: (150)*32=4800 → local_eval=1800
+                 * Density 0 zones tolerate moderate pollution (~56) before
+                 * local_eval goes negative, preventing early-game stalls. */
+                int lv = 150 + (int)game->map[y][x].density * 30;
                 int pv = lv - (int)game->map[y][x].pollution;
                 if (pv < 0) pv = 0;
                 pv = pv * 32;
@@ -1078,7 +1083,7 @@ void update_buildings(GameState* game) {
                 local_eval = 1500 - (int)game->map[y][x].pollution * 12;
                 if (!has_road) local_eval = -3000;
             } else {
-                /* Industrial: always 0 unless no road */
+                /* Industrial: no land-value sensitivity */
                 local_eval = 0;
                 if (!has_road) local_eval = -1000;
             }
@@ -1095,9 +1100,15 @@ void update_buildings(GameState* game) {
                 zscore = 0;
 
             /* --- Growth or decay (mutually exclusive) --- */
-            if (zscore >= 0 && pop_count < 9) {
-                /* Positive demand: grow */
-                int grow_chance = 5 + zscore / 150;
+            if (pop_count < 9 && zscore > -500) {
+                /* Growth: scales with zscore, but always has a minimum
+                 * chance (2%) so the economy never fully stalls.
+                 * Only blocked by severe conditions (no power/road). */
+                int grow_chance;
+                if (zscore >= 0)
+                    grow_chance = 5 + zscore / 150;
+                else
+                    grow_chance = 2;
                 if (grow_chance > 60) grow_chance = 60;
                 if (rand_range(0, 99) < (unsigned)grow_chance)
                     zone_grow_one(game, x, y, pop_count);
@@ -1131,6 +1142,32 @@ static unsigned int year_from_day(unsigned int game_day) {
         year++;
     }
     return year;
+}
+
+/*
+ * Return a combined year*12+month index for a given game_day.
+ * Lets us detect month boundaries cheaply.
+ */
+static unsigned int month_index_from_day(unsigned int game_day) {
+    static const int mon_days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    unsigned int year = 1900;
+    unsigned int days_left = game_day;
+    int leap, yd, m, md;
+    while (1) {
+        leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+        yd = 365 + leap;
+        if (days_left < (unsigned int)yd) break;
+        days_left -= yd;
+        year++;
+    }
+    leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+    for (m = 0; m < 12; m++) {
+        md = mon_days[m] + (m == 1 && leap ? 1 : 0);
+        if (days_left < (unsigned int)md) break;
+        days_left -= md;
+    }
+    if (m >= 12) m = 11;
+    return year * 12 + m;
 }
 
 /*
@@ -1232,8 +1269,6 @@ static void process_year_end(GameState *game) {
     /* Set pending flags */
     if (!game->auto_budget)
         game->pending_budget = 1;
-    if (game->show_newspaper)
-        game->pending_newspaper = 1;
 }
 
 void update_game(GameState* game) {
@@ -1256,6 +1291,18 @@ void update_game(GameState* game) {
                 unsigned int prev_year = year_from_day(game->game_day - 1);
                 if (cur_year != prev_year && game->game_day > 0) {
                     process_year_end(game);
+                }
+            }
+
+            /* Month-end: trigger newspaper */
+            {
+                unsigned int cur_mi = month_index_from_day(game->game_day);
+                if (cur_mi != game->last_month_idx) {
+                    game->last_month_idx = cur_mi;
+                    /* Pick a new random filler story for this month */
+                    game->last_news_filler = (unsigned char)rand_range(0, 7);
+                    if (game->show_newspaper)
+                        game->pending_newspaper = 1;
                 }
             }
         }
@@ -1536,15 +1583,25 @@ void place_tile(GameState* game, unsigned short x, unsigned short y, unsigned ch
 /* ---- Save / Load ---- */
 
 #define SAVE_MAGIC 0x4353  /* "CS" */
-#define SAVE_VERSION 2
+#define SAVE_VERSION 3
 
-int save_game(GameState* game, const char* filename) {
+int save_game(GameState* game, const char* filename, const char* slot_name) {
     FILE *f = fopen(filename, "wb");
     unsigned short magic = SAVE_MAGIC;
     unsigned short ver = SAVE_VERSION;
+    char name_buf[26];
+    int i;
     if (!f) return 0;
+    /* Write header */
     fwrite(&magic, sizeof(magic), 1, f);
     fwrite(&ver, sizeof(ver), 1, f);
+    /* Write slot name (25 chars + null, zero-padded) */
+    for (i = 0; i < 26; i++) name_buf[i] = 0;
+    if (slot_name) {
+        for (i = 0; i < 25 && slot_name[i]; i++)
+            name_buf[i] = slot_name[i];
+    }
+    fwrite(name_buf, 26, 1, f);
     fwrite(&game->population, sizeof(game->population), 1, f);
     fwrite(&game->num_buildings, sizeof(game->num_buildings), 1, f);
     fwrite(&game->num_humans, sizeof(game->num_humans), 1, f);
@@ -1584,9 +1641,14 @@ int load_game(GameState* game, const char* filename) {
     if (!f) return 0;
     fread(&magic, sizeof(magic), 1, f);
     fread(&ver, sizeof(ver), 1, f);
-    if (magic != SAVE_MAGIC || ver != SAVE_VERSION) {
+    if (magic != SAVE_MAGIC || (ver != 2 && ver != SAVE_VERSION)) {
         fclose(f);
         return 0;
+    }
+    /* v3 has a 26-byte slot name after header; skip it */
+    if (ver >= 3) {
+        char skip_name[26];
+        fread(skip_name, 26, 1, f);
     }
     fread(&game->population, sizeof(game->population), 1, f);
     fread(&game->num_buildings, sizeof(game->num_buildings), 1, f);
@@ -1624,6 +1686,43 @@ int load_game(GameState* game, const char* filename) {
     return 1;
 }
 
+/*
+ * Build the DOS filename for a save slot (1-20).
+ * Output: "CITYSIM.S01" through "CITYSIM.S20".
+ */
+static void slot_filename(int slot, char *buf) {
+    sprintf(buf, "CITYSIM.S%02d", slot + 1);
+}
+
+/*
+ * Scan all 20 save slots and populate save_names[] and save_exists[].
+ */
+void scan_save_slots(GameState* game) {
+    int i;
+    for (i = 0; i < 19; i++) {
+        char fname[16];
+        FILE *f;
+        unsigned short magic, ver;
+        game->save_exists[i] = 0;
+        game->save_names[i][0] = '\0';
+        slot_filename(i, fname);
+        f = fopen(fname, "rb");
+        if (!f) continue;
+        if (fread(&magic, sizeof(magic), 1, f) == 1 &&
+            fread(&ver, sizeof(ver), 1, f) == 1 &&
+            magic == SAVE_MAGIC) {
+            game->save_exists[i] = 1;
+            if (ver >= 3) {
+                fread(game->save_names[i], 26, 1, f);
+                game->save_names[i][25] = '\0';
+            } else {
+                sprintf(game->save_names[i], "Save %d", i + 1);
+            }
+        }
+        fclose(f);
+    }
+}
+
 /* Recentre scroll around cursor for the current zoom level */
 static void recentre_scroll(GameState* game) {
     int tile_px, vtx, vty;
@@ -1642,6 +1741,91 @@ static void recentre_scroll(GameState* game) {
         game->scroll_x = MAP_WIDTH - vtx;
     if (game->scroll_y + vty > MAP_HEIGHT)
         game->scroll_y = MAP_HEIGHT - vty;
+}
+
+/*
+ * Execute a menu item action by action code.  Shared by Enter key
+ * and shortcut-key paths so behaviour stays in one place.
+ */
+static void exec_menu_action(GameState* game, unsigned char action,
+                             unsigned char tile_type) {
+    switch (action) {
+        case 0: /* Set tool */
+            game->current_tool = tile_type & 0x1F;
+            game->current_density = tile_type >> 5;
+            game->menu_active = 0;
+            break;
+        case 1: /* Help */
+            game->menu_active = 0;
+            game->game_state = STATE_MENU;
+            break;
+        case 2: /* Quit */
+            set_text_mode();
+            exit(0);
+            break;
+        case 3: /* About */
+            game->menu_active = 0;
+            game->game_state = STATE_ABOUT;
+            break;
+        case 4: /* Noop / placeholder */
+            break;
+        case 5: /* Save */
+            game->menu_active = 0;
+            game->save_mode = 0;
+            game->save_slot = 0;
+            game->save_naming = 0;
+            scan_save_slots(game);
+            game->game_state = STATE_FILE_BROWSER;
+            break;
+        case 6: /* Load */
+            game->menu_active = 0;
+            game->save_mode = 1;
+            game->save_slot = 0;
+            game->save_naming = 0;
+            scan_save_slots(game);
+            game->game_state = STATE_FILE_BROWSER;
+            break;
+        case 7: /* Toggle overlay */
+            game->overlay_flags ^= tile_type;
+            break;
+        case 8: /* Budget screen */
+            game->menu_active = 0;
+            game->game_state = STATE_BUDGET;
+            break;
+        case 9: /* Set game speed */
+            game->game_speed = tile_type;
+            game->menu_active = 0;
+            break;
+        case 10: /* Query mode */
+            game->menu_active = 0;
+            game->query_mode = 1;
+            break;
+        case 11: /* Toggle auto budget */
+            game->auto_budget = !game->auto_budget;
+            break;
+        case 12: /* Show newspaper */
+            game->menu_active = 0;
+            game->game_state = STATE_NEWSPAPER;
+            break;
+        case 13: { /* Toggle collapsible section */
+            if (tile_type == TILE_RESIDENTIAL)
+                game->menu_expand ^= 1;
+            else if (tile_type == TILE_COMMERCIAL)
+                game->menu_expand ^= 2;
+            else if (tile_type == TILE_INDUSTRIAL)
+                game->menu_expand ^= 4;
+        } break;
+        case 14: /* New Game — return to splash */
+            game->menu_active = 0;
+            game->game_state = STATE_SPLASH;
+            break;
+        case 15: /* Toggle auto newspaper */
+            game->show_newspaper = !game->show_newspaper;
+            break;
+        case 16: /* Toggle debugger */
+            game->debug_mode = !game->debug_mode;
+            break;
+    }
 }
 
 void handle_menu_input(GameState* game, int key, int extended) {
@@ -1677,6 +1861,13 @@ void handle_menu_input(GameState* game, int key, int extended) {
             case 31: game->menu_selected = 2; game->menu_drop_sel = menu_first_selectable(2, game->menu_expand); break;
             case 47: game->menu_selected = 3; game->menu_drop_sel = menu_first_selectable(3, game->menu_expand); break;
             case 24: game->menu_selected = 4; game->menu_drop_sel = menu_first_selectable(4, game->menu_expand); break;
+            case 59: /* F1 - Help (works in any menu) */
+                exec_menu_action(game, 1, 0);
+                return;
+            case 63: /* F5 - Budget (Options menu) */
+                if (game->menu_selected == 4)
+                    exec_menu_action(game, 8, 0);
+                return;
         }
         return;
     }
@@ -1696,67 +1887,80 @@ void handle_menu_input(GameState* game, int key, int extended) {
                 items = menu_items[game->menu_selected];
                 if (items[game->menu_drop_sel].flags & (MF_HEADING | MF_DISABLED))
                     break;
-                switch (items[game->menu_drop_sel].action) {
-                    case 0: /* Set tool */
-                        game->current_tool = items[game->menu_drop_sel].tile_type & 0x1F;
-                        game->current_density = items[game->menu_drop_sel].tile_type >> 5;
-                        game->menu_active = 0;
-                        break;
-                    case 1: /* Help */
-                        game->menu_active = 0;
-                        game->game_state = STATE_MENU;
-                        break;
-                    case 2: /* Quit */
-                        set_text_mode();
-                        exit(0);
-                        break;
-                    case 3: /* About */
-                        game->menu_active = 0;
-                        game->game_state = STATE_ABOUT;
-                        break;
-                    case 4: /* Noop / placeholder */
-                        break;
-                    case 5: /* Save */
-                        game->menu_active = 0;
-                        save_game(game, "CITYSIM.SAV");
-                        game->needs_redraw = 1;
-                        break;
-                    case 6: /* Load */
-                        game->menu_active = 0;
-                        if (load_game(game, "CITYSIM.SAV"))
-                            game->needs_redraw = 1;
-                        break;
-                    case 7: /* Toggle overlay */
-                        game->overlay_flags ^= items[game->menu_drop_sel].tile_type;
-                        break;
-                    case 8: /* Budget screen */
-                        game->menu_active = 0;
-                        game->game_state = STATE_BUDGET;
-                        break;
-                    case 9: /* Set game speed */
-                        game->game_speed = items[game->menu_drop_sel].tile_type;
-                        game->menu_active = 0;
-                        break;
-                    case 10: /* Query mode */
-                        game->menu_active = 0;
-                        game->query_mode = 1;
-                        break;
-                    case 11: /* Toggle auto budget */
-                        game->auto_budget = !game->auto_budget;
-                        break;
-                    case 12: /* Toggle newspaper */
-                        game->show_newspaper = !game->show_newspaper;
-                        break;
-                    case 13: { /* Toggle collapsible section */
-                        unsigned char tt = items[game->menu_drop_sel].tile_type;
-                        if (tt == TILE_RESIDENTIAL)
-                            game->menu_expand ^= 1;
-                        else if (tt == TILE_COMMERCIAL)
-                            game->menu_expand ^= 2;
-                        else if (tt == TILE_INDUSTRIAL)
-                            game->menu_expand ^= 4;
-                    } break;
+                exec_menu_action(game,
+                    items[game->menu_drop_sel].action,
+                    items[game->menu_drop_sel].tile_type);
+            }
+            break;
+        default:
+            /* Per-menu keyboard shortcuts */
+            switch (game->menu_selected) {
+            case 0: /* File menu */
+                switch (key) {
+                    case 'n': case 'N': exec_menu_action(game, 14, 0); break;
+                    case 'a': case 'A': exec_menu_action(game, 3, 0); break;
+                    case 'h': case 'H': exec_menu_action(game, 1, 0); break;
+                    case 's': case 'S': exec_menu_action(game, 5, 0); break;
+                    case 'l': case 'L': exec_menu_action(game, 6, 0); break;
+                    case 'q': case 'Q': exec_menu_action(game, 2, 0); break;
                 }
+                break;
+            case 1: /* Build menu */
+                switch (key) {
+                    case 'r': case 'R':
+                        exec_menu_action(game, 0, TILE_RESIDENTIAL | ((unsigned char)game->current_density << 5));
+                        break;
+                    case 'c': case 'C':
+                        exec_menu_action(game, 0, TILE_COMMERCIAL | ((unsigned char)game->current_density << 5));
+                        break;
+                    case 'i': case 'I':
+                        exec_menu_action(game, 0, TILE_INDUSTRIAL | ((unsigned char)game->current_density << 5));
+                        break;
+                    case 'b': case 'B':
+                        exec_menu_action(game, 0, TILE_BULLDOZER); break;
+                    case 'd': case 'D':
+                        exec_menu_action(game, 0, TILE_ROAD); break;
+                    case 't': case 'T':
+                        exec_menu_action(game, 0, TILE_RAIL); break;
+                    case 'l': case 'L':
+                        exec_menu_action(game, 0, TILE_POWER_LINE); break;
+                    case 'p': case 'P':
+                        exec_menu_action(game, 0, TILE_PARK); break;
+                    case 'f': case 'F':
+                        exec_menu_action(game, 0, TILE_POLICE); break;
+                    case 'e': case 'E':
+                        exec_menu_action(game, 0, TILE_FIRE); break;
+                    case 'o': case 'O':
+                        exec_menu_action(game, 0, TILE_HOSPITAL); break;
+                    case 'a': case 'A':
+                        exec_menu_action(game, 0, TILE_AIRPORT); break;
+                }
+                break;
+            case 2: /* Speed menu */
+                switch (key) {
+                    case 'p': case 'P': exec_menu_action(game, 9, 0); break;
+                    case 's': case 'S': exec_menu_action(game, 9, 1); break;
+                    case 'n': case 'N': exec_menu_action(game, 9, 2); break;
+                    case 'f': case 'F': exec_menu_action(game, 9, 3); break;
+                    case 'a': case 'A': exec_menu_action(game, 9, 4); break;
+                }
+                break;
+            case 3: /* View menu */
+                switch (key) {
+                    case 'p': case 'P': exec_menu_action(game, 7, OVERLAY_POLLUTION); break;
+                    case 'c': case 'C': exec_menu_action(game, 7, OVERLAY_CRIME); break;
+                    case 'o': case 'O': exec_menu_action(game, 7, OVERLAY_POWER); break;
+                }
+                break;
+            case 4: /* Options menu */
+                switch (key) {
+                    case '?': exec_menu_action(game, 10, 0); break;
+                    case 'a': case 'A': exec_menu_action(game, 11, 0); break;
+                    case 'n': case 'N': exec_menu_action(game, 12, 0); break;
+                    case 's': case 'S': exec_menu_action(game, 15, 0); break;
+                    case 'd': case 'D': exec_menu_action(game, 16, 0); break;
+                }
+                break;
             }
             break;
     }
@@ -2115,7 +2319,12 @@ void handle_input(GameState* game) {
                 exit(0);
                 break;
             case 27: /* ESC */
-                if (game->game_state == STATE_HUMAN_VIEW || game->game_state == STATE_MENU) {
+                if (game->query_popup) {
+                    /* Dismiss query/debug popup */
+                    game->query_popup = 0;
+                    game->query_mode = 0;
+                    game->needs_redraw = 1;
+                } else if (game->game_state == STATE_HUMAN_VIEW || game->game_state == STATE_MENU) {
                     game->game_state = STATE_CITY_VIEW;
                 } else if (game->game_state == STATE_CITY_VIEW) {
                     /* Open menu */

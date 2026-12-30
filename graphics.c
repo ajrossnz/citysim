@@ -1487,7 +1487,271 @@ void draw_query_popup(GameState* game) {
         line_y += 14;
     }
 
-    draw_text(px + 10, py + ph - 18, "Press SPACE or ENTER to close", COLOR_DARK_GRAY);
+    draw_text(px + 10, py + ph - 18, "SPACE/ENTER/ESC to close", COLOR_DARK_GRAY);
+}
+
+void draw_debug_query(GameState* game) {
+    /*
+     * Full-screen debug overlay.  Shows global RCI valve diagnostics
+     * and, when the cursor is on a zone, per-tile zscore breakdown.
+     * Line spacing: 16px between data lines, 18px for section headers.
+     */
+    static const int tax_tbl[] = {
+        200,150,120,100,80,50,30,0,-10,-40,-100,
+        -150,-200,-250,-300,-350,-400,-450,-500,-550,-600
+    };
+    static const int diff_ind_x10[] = { 12, 11, 10 };
+
+    int y;
+    char buf[80];
+    unsigned short cx = game->cursor_x, cy = game->cursor_y;
+    Tile *t = &game->map[cy][cx];
+
+    long norm_r = (long)game->r_pop;
+    long cp = (long)game->c_pop;
+    long ip = (long)game->i_pop;
+    long total_jobs = cp + ip;
+    long employ_x100, migr_x100, births_x100, proj_r_x100;
+    long labor_x100, proj_c_x100, proj_i_x100;
+    long res_ratio, com_ratio, ind_ratio;
+    int tax_idx, tax_bonus;
+    int res_target, com_target, ind_target;
+
+    /* Recompute valve internals (mirrors update_game) */
+    if (norm_r > 0)
+        employ_x100 = total_jobs * 100 / norm_r;
+    else
+        employ_x100 = 100;
+    migr_x100 = norm_r * (employ_x100 - 100) / 100;
+    births_x100 = norm_r * 2;
+    proj_r_x100 = norm_r * 100 + migr_x100 * 100 + births_x100;
+
+    if (total_jobs > 0)
+        labor_x100 = norm_r * 100 / total_jobs;
+    else
+        labor_x100 = 100;
+    if (labor_x100 > 130) labor_x100 = 130;
+    if (labor_x100 < 0) labor_x100 = 0;
+
+    proj_c_x100 = norm_r * 100 / 3;
+    if (labor_x100 < 100)
+        proj_c_x100 = proj_c_x100 * labor_x100 / 100;
+
+    proj_i_x100 = ip * labor_x100 * diff_ind_x10[game->difficulty < 3 ? game->difficulty : 1] / 1000;
+    if (proj_i_x100 < 500) proj_i_x100 = 500;
+
+    if (norm_r > 0) res_ratio = proj_r_x100 / norm_r; else res_ratio = 130;
+    if (res_ratio > 200) res_ratio = 200;
+    if (cp > 0) com_ratio = proj_c_x100 / cp; else com_ratio = proj_c_x100;
+    if (com_ratio > 200) com_ratio = 200;
+    if (ip > 0) ind_ratio = proj_i_x100 / ip; else ind_ratio = proj_i_x100;
+    if (ind_ratio > 200) ind_ratio = 200;
+
+    tax_idx = (int)game->city_tax + (int)game->difficulty;
+    if (tax_idx > 20) tax_idx = 20;
+    if (tax_idx < 0) tax_idx = 0;
+    tax_bonus = tax_tbl[tax_idx];
+
+    res_target = (int)((res_ratio - 100) * 6) + tax_bonus;
+    com_target = (int)((com_ratio - 100) * 6) + tax_bonus;
+    ind_target = (int)((ind_ratio - 100) * 6) + tax_bonus;
+
+    /* --- Draw --- */
+    clear_screen(COLOR_BLACK);
+    draw_text(4, 2, "DEBUG QUERY", COLOR_YELLOW);
+    sprintf(buf, "Cursor (%u,%u)  Type: %s", cx, cy, get_tile_name(t->type));
+    draw_text(200, 2, buf, COLOR_LIGHT_GRAY);
+
+    draw_filled_rect(0, 16, 640, 1, COLOR_DARK_GRAY);
+    y = 20;
+
+    /* --- Global economy section --- */
+    draw_text(4, y, "--- CITY OVERVIEW ---", COLOR_WHITE);
+    y += 16;
+
+    sprintf(buf, "Residents:%u  Commercial:%u  Industrial:%u  Jobs:%ld",
+            game->r_pop, game->c_pop, game->i_pop, total_jobs);
+    draw_text(4, y, buf, COLOR_LIGHT_GRAY);
+    y += 16;
+
+    sprintf(buf, "Employment:%ld%%  Tax bonus:%+d", employ_x100, tax_bonus);
+    draw_text(4, y, buf, COLOR_LIGHT_GRAY);
+    y += 18;
+
+    /* Residential analysis */
+    sprintf(buf, "R: demand=%+d  (target=%+d  ratio=%ld%%)",
+            game->rci_demand[0], res_target, res_ratio);
+    draw_text(4, y, buf, game->rci_demand[0] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
+    y += 16;
+    if (norm_r == 0) {
+        draw_text(20, y, "No residents yet, bootstrap giving free demand", COLOR_YELLOW);
+    } else if (employ_x100 < 80) {
+        draw_text(20, y, "Not enough jobs! Build more C/I zones", COLOR_LIGHT_RED);
+    } else if (tax_bonus < -50) {
+        draw_text(20, y, "Taxes too high, discouraging residents", COLOR_LIGHT_RED);
+    } else if (res_ratio < 100) {
+        draw_text(20, y, "Too many homes for current job market", COLOR_BROWN);
+    } else {
+        draw_text(20, y, "Healthy: residents want to move in", COLOR_GREEN);
+    }
+    y += 18;
+
+    /* Commercial analysis */
+    sprintf(buf, "C: demand=%+d  (target=%+d  ratio=%ld%%)",
+            game->rci_demand[1], com_target, com_ratio);
+    draw_text(4, y, buf, game->rci_demand[1] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
+    y += 16;
+    if (cp == 0 && norm_r > 0) {
+        draw_text(20, y, "No shops yet, bootstrap giving free demand", COLOR_YELLOW);
+    } else if (norm_r == 0) {
+        draw_text(20, y, "No residents = no shoppers", COLOR_LIGHT_RED);
+    } else if (com_ratio < 100) {
+        draw_text(20, y, "Too many shops for the population", COLOR_LIGHT_RED);
+    } else if (tax_bonus < -50) {
+        draw_text(20, y, "Taxes too high, hurting business", COLOR_LIGHT_RED);
+    } else {
+        draw_text(20, y, "Healthy: shoppers want more stores", COLOR_GREEN);
+    }
+    y += 18;
+
+    /* Industrial analysis */
+    sprintf(buf, "I: demand=%+d  (target=%+d  ratio=%ld%%)",
+            game->rci_demand[2], ind_target, ind_ratio);
+    draw_text(4, y, buf, game->rci_demand[2] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
+    y += 16;
+    if (ip == 0 && norm_r > 0) {
+        draw_text(20, y, "No industry yet, bootstrap giving free demand", COLOR_YELLOW);
+    } else if (labor_x100 < 50) {
+        draw_text(20, y, "Not enough workers! Build more R zones", COLOR_LIGHT_RED);
+    } else if (ind_ratio < 100) {
+        draw_text(20, y, "Too many factories for the workforce", COLOR_LIGHT_RED);
+    } else if (tax_bonus < -50) {
+        draw_text(20, y, "Taxes too high, driving factories away", COLOR_LIGHT_RED);
+    } else {
+        draw_text(20, y, "Healthy: industry wants to expand", COLOR_GREEN);
+    }
+    y += 18;
+
+    /* --- Per-tile section --- */
+    draw_filled_rect(0, y, 640, 1, COLOR_DARK_GRAY);
+    y += 4;
+
+    if (t->type == TILE_RESIDENTIAL || t->type == TILE_COMMERCIAL ||
+        t->type == TILE_INDUSTRIAL) {
+        unsigned char dev = t->development;
+        unsigned short ax = cx - (dev % 3);
+        unsigned short ay = cy - (dev / 3);
+        Tile *anchor = &game->map[ay][ax];
+        int pop_count = 0, r, c;
+        int has_road, local_eval, zscore, valve_idx;
+        int grow_chance, decay_chance;
+
+        draw_text(4, y, "--- THIS ZONE ---", COLOR_WHITE);
+        y += 16;
+
+        /* Count pop */
+        if (ay + 2 < MAP_HEIGHT && ax + 2 < MAP_WIDTH)
+            for (r = 0; r < 3; r++)
+                for (c = 0; c < 3; c++)
+                    if (game->map[ay+r][ax+c].population) pop_count++;
+
+        sprintf(buf, "Pop: %d/9   Density: %u   Power: %s",
+                pop_count, anchor->density,
+                anchor->power ? "Yes" : "NO");
+        draw_text(4, y, buf, COLOR_LIGHT_GRAY);
+        y += 16;
+
+        /* Road access */
+        has_road = 0;
+        for (r = -1; r <= 3 && !has_road; r++)
+            for (c = -1; c <= 3 && !has_road; c++) {
+                int ny, nx;
+                if (r >= 0 && r <= 2 && c >= 0 && c <= 2) continue;
+                ny = (int)ay + r; nx = (int)ax + c;
+                if (ny >= 0 && ny < MAP_HEIGHT && nx >= 0 && nx < MAP_WIDTH)
+                    if (game->map[ny][nx].type == TILE_ROAD) has_road = 1;
+            }
+
+        /* Compute local_eval (mirrors update_game exactly) */
+        if (t->type == TILE_RESIDENTIAL) {
+            int lv = 150 + (int)anchor->density * 30;
+            int pv = lv - (int)anchor->pollution;
+            if (pv < 0) pv = 0;
+            pv = pv * 32;
+            if (pv > 6000) pv = 6000;
+            local_eval = pv - 3000;
+            if (!has_road) local_eval = -3000;
+            valve_idx = 0;
+        } else if (t->type == TILE_COMMERCIAL) {
+            local_eval = 1500 - (int)anchor->pollution * 12;
+            if (!has_road) local_eval = -3000;
+            valve_idx = 1;
+        } else {
+            local_eval = 0;
+            if (!has_road) local_eval = -1000;
+            valve_idx = 2;
+        }
+
+        zscore = game->rci_demand[valve_idx] + local_eval;
+        if (!anchor->power) zscore = -500;
+        if (t->type == TILE_RESIDENTIAL &&
+            anchor->pollution > 128 && zscore > 0)
+            zscore = 0;
+
+        sprintf(buf, "Score: %+d  (demand %+d + local %+d)",
+                zscore, game->rci_demand[valve_idx], local_eval);
+        draw_text(4, y, buf, COLOR_LIGHT_CYAN);
+        y += 16;
+
+        /* Growth/decay verdict */
+        if (!anchor->power) {
+            draw_text(4, y, "NO POWER - zone cannot grow", COLOR_LIGHT_RED);
+        } else if (!has_road) {
+            draw_text(4, y, "NO ROAD ACCESS - zone cannot grow", COLOR_LIGHT_RED);
+        } else if (pop_count >= 9) {
+            draw_text(4, y, "FULL - zone at maximum population", COLOR_GREEN);
+        } else if (zscore >= 0) {
+            grow_chance = 5 + zscore / 150;
+            if (grow_chance > 60) grow_chance = 60;
+            sprintf(buf, "GROWING: %d%% chance each tick", grow_chance);
+            draw_text(4, y, buf, COLOR_GREEN);
+        } else if (zscore > -500) {
+            /* Negative score but not severe: slow growth still possible */
+            draw_text(4, y, "SLOW GROWTH: 2% chance each tick (low demand)", COLOR_BROWN);
+        } else if (pop_count > 0) {
+            decay_chance = 1 + (-zscore - 100) / 300;
+            if (decay_chance > 30) decay_chance = 30;
+            sprintf(buf, "LOSING POP: %d%% chance each tick", decay_chance);
+            draw_text(4, y, buf, COLOR_LIGHT_RED);
+        }
+        y += 16;
+
+        /* Factors affecting this zone */
+        if (t->type == TILE_RESIDENTIAL && anchor->pollution > 0) {
+            sprintf(buf, "Pollution %u reducing land value",
+                    anchor->pollution);
+            draw_text(4, y, buf, anchor->pollution > 60 ? COLOR_LIGHT_RED : COLOR_BROWN);
+            y += 16;
+        }
+        if (t->type == TILE_COMMERCIAL && anchor->pollution > 50) {
+            sprintf(buf, "Pollution %u hurting business", anchor->pollution);
+            draw_text(4, y, buf, COLOR_LIGHT_RED);
+            y += 16;
+        }
+        if (t->type == TILE_RESIDENTIAL && anchor->pollution > 128) {
+            draw_text(4, y, "Extreme pollution blocking all growth", COLOR_LIGHT_RED);
+            y += 16;
+        }
+    } else {
+        draw_text(4, y + 4, "--- NOT A ZONE ---", COLOR_DARK_GRAY);
+        y += 20;
+        sprintf(buf, "Power: %s   Pollution: %u   Crime: %u",
+                t->power ? "Yes" : "No", t->pollution, t->crime);
+        draw_text(4, y, buf, COLOR_LIGHT_GRAY);
+    }
+
+    draw_filled_rect(0, 338, 640, 1, COLOR_DARK_GRAY);
+    draw_text(4, 342, "SPACE/ENTER/ESC to close", COLOR_DARK_GRAY);
 }
 
 void draw_help_screen(void) {
@@ -1836,10 +2100,9 @@ void draw_newspaper(GameState* game) {
     }
     y += 22;
 
-    /* Fun random filler story */
+    /* Fun filler story (cached so re-showing gives the same one) */
     {
-        unsigned int story = rand_range(0, 7);
-        switch (story) {
+        switch (game->last_news_filler) {
             case 0: draw_text(40, y, "Dog show draws record crowds!", COLOR_BLACK); break;
             case 1: draw_text(40, y, "Local baker wins pie contest", COLOR_BLACK); break;
             case 2: draw_text(40, y, "New park delights children", COLOR_BLACK); break;
@@ -1853,6 +2116,61 @@ void draw_newspaper(GameState* game) {
 
     draw_filled_rect(20, 318, 600, 2, COLOR_BLACK);
     draw_text(160, 326, "Press any key to continue", COLOR_DARK_GRAY);
+}
+
+void draw_file_browser(GameState* game) {
+    int i, y;
+    char buf[50];
+    const char *title;
+
+    clear_screen(COLOR_BLUE);
+
+    title = game->save_mode ? "LOAD GAME" : "SAVE GAME";
+    draw_text(260, 8, title, COLOR_WHITE);
+
+    /* Column headers */
+    draw_text(60, 30, "Slot  Filename     City Name", COLOR_LIGHT_CYAN);
+    draw_filled_rect(50, 42, 540, 1, COLOR_LIGHT_CYAN);
+
+    /* List 20 slots, 10 visible at a time with scrolling */
+    for (i = 0; i < 19; i++) {
+        unsigned char fg;
+        y = 48 + i * 14;
+        if (y > 326) break;  /* don't overflow screen */
+
+        if (i == game->save_slot) {
+            draw_filled_rect(50, y - 1, 540, 14, COLOR_CYAN);
+            fg = COLOR_WHITE;
+        } else {
+            fg = COLOR_LIGHT_GRAY;
+        }
+
+        sprintf(buf, " %2d   CITYSIM.S%02d", i + 1, i + 1);
+        draw_text(60, y, buf, fg);
+
+        if (game->save_naming && i == game->save_slot) {
+            /* Show the name being typed with a cursor */
+            draw_text(276, y, game->save_input, COLOR_YELLOW);
+            if (game->save_input_len < 25)
+                draw_char(276 + game->save_input_len * 12, y, '_', COLOR_YELLOW);
+        } else if (game->save_exists[i]) {
+            draw_text(276, y, game->save_names[i], fg);
+        } else {
+            draw_text(276, y, "- empty -", COLOR_DARK_GRAY);
+        }
+    }
+
+    /* Instructions */
+    draw_filled_rect(50, 336, 540, 1, COLOR_LIGHT_CYAN);
+    if (game->save_naming) {
+        draw_text(60, 340, "Type name, ENTER to save, ESC to cancel", COLOR_LIGHT_GRAY);
+    } else if (game->save_mode) {
+        draw_text(60, 340, "Up/Down to select, ENTER to load, ESC to cancel",
+                  COLOR_LIGHT_GRAY);
+    } else {
+        draw_text(60, 340, "Up/Down to select, ENTER to save, ESC to cancel",
+                  COLOR_LIGHT_GRAY);
+    }
 }
 
 void draw_splash_screen(void) {
@@ -1947,13 +2265,14 @@ static const int menu_label_w[] = { 4, 5, 5, 4, 7 };
 
 /* File menu */
 static const MenuItem menu_cs[] = {
-    { "About CitySim",  0, 0, 3 },
-    { "Help        F1", 0, 0, 1 },
-    { "Save Game",      0, 0, 5 },
-    { "Load Game",      0, 0, 6 },
-    { "Quit       ^Q",  0, 0, 2 }
+    { "New Game      N", 0, 0, 14 },
+    { "About CitySim A", 0, 0, 3 },
+    { "Help         F1", 0, 0, 1 },
+    { "Save Game     S", 0, 0, 5 },
+    { "Load Game     L", 0, 0, 6 },
+    { "Quit         ^Q", 0, 0, 2 }
 };
-#define MENU_CS_COUNT 5
+#define MENU_CS_COUNT 6
 
 /* Build menu — R/C/I have collapsible sub-items */
 static const MenuItem menu_build[] = {
@@ -1970,11 +2289,11 @@ static const MenuItem menu_build[] = {
     { "  Medium",        MF_CHILD_I, TILE_INDUSTRIAL  | (1 << 5),   0 },
     { "  Heavy",         MF_CHILD_I, TILE_INDUSTRIAL  | (2 << 5),   0 },
     { "Bulldozer     B", 0, TILE_BULLDOZER, 0 },
-    { "Road",            0, TILE_ROAD, 0 },
-    { "Rail",            0, TILE_RAIL, 0 },
-    { "Power Line",      0, TILE_POWER_LINE, 0 },
-    { "Park",            0, TILE_PARK, 0 },
-    { "Power Plant",     0, TILE_POWER_PLANT, 0 },
+    { "Road            D", 0, TILE_ROAD, 0 },
+    { "Rail            T", 0, TILE_RAIL, 0 },
+    { "Power Line      L", 0, TILE_POWER_LINE, 0 },
+    { "Park            P", 0, TILE_PARK, 0 },
+    { "Power Plant",      0, TILE_POWER_PLANT, 0 },
     { "Police Dept   F", 0, TILE_POLICE, 0 },
     { "Fire Station  E", 0, TILE_FIRE, 0 },
     { "Hospital      O", 0, TILE_HOSPITAL, 0 },
@@ -1984,30 +2303,32 @@ static const MenuItem menu_build[] = {
 
 /* Speed menu — tile_type stores the speed value for action 9 */
 static const MenuItem menu_speed[] = {
-    { "Pause",   0, 0, 9 },
-    { "Slow",    0, 1, 9 },
-    { "Normal",  0, 2, 9 },
-    { "Fast",    0, 3, 9 },
-    { "Fastest", 0, 4, 9 }
+    { "Pause          P", 0, 0, 9 },
+    { "Slow           S", 0, 1, 9 },
+    { "Normal         N", 0, 2, 9 },
+    { "Fast           F", 0, 3, 9 },
+    { "Fastest        A", 0, 4, 9 }
 };
 #define MENU_SPEED_COUNT 5
 
 /* View menu — tile_type stores the overlay bit for action 7 */
 static const MenuItem menu_view[] = {
-    { "Pollution", 0, OVERLAY_POLLUTION, 7 },
-    { "Crime",     0, OVERLAY_CRIME,     7 },
-    { "Power",     0, OVERLAY_POWER,     7 }
+    { "Pollution      P", 0, OVERLAY_POLLUTION, 7 },
+    { "Crime          C", 0, OVERLAY_CRIME,     7 },
+    { "Power          O", 0, OVERLAY_POWER,     7 }
 };
 #define MENU_VIEW_COUNT 3
 
 /* Options menu */
 static const MenuItem menu_options[] = {
-    { "Budget     F5", 0, 0, 8 },
-    { "Query       ?", 0, 0, 10 },
-    { "Auto Budget",   0, 0, 11 },
-    { "Newspaper",     0, 0, 12 }
+    { "Budget        F5", 0, 0, 8 },
+    { "Query          ?", 0, 0, 10 },
+    { "Auto Budget    A", 0, 0, 11 },
+    { "Newspaper      N", 0, 0, 12 },
+    { "Auto Newspaper S", 0, 0, 15 },
+    { "Debugger       D", 0, 0, 16 }
 };
-#define MENU_OPTIONS_COUNT 4
+#define MENU_OPTIONS_COUNT 6
 
 const MenuItem *menu_items[] = { menu_cs, menu_build, menu_speed, menu_view, menu_options };
 const int menu_counts[] = { MENU_CS_COUNT, MENU_BUILD_COUNT, MENU_SPEED_COUNT, MENU_VIEW_COUNT, MENU_OPTIONS_COUNT };
@@ -2111,7 +2432,7 @@ void draw_menu_dropdown(GameState* game) {
 
     /* Dropdown position */
     drop_x = menu_label_x[game->menu_selected];
-    drop_w = 180;  /* fixed width for all dropdowns */
+    drop_w = 210;  /* fixed width for all dropdowns */
     drop_h = visible_count * 16 + 2;  /* 16px per row + 2px border */
 
     /* White background with black border */
@@ -2149,7 +2470,8 @@ void draw_menu_dropdown(GameState* game) {
             (items[i].action == 9 &&
              items[i].tile_type == game->game_speed) ||
             (items[i].action == 11 && game->auto_budget) ||
-            (items[i].action == 12 && game->show_newspaper)) {
+            (items[i].action == 15 && game->show_newspaper) ||
+            (items[i].action == 16 && game->debug_mode)) {
             draw_text_bg(drop_x + 4, item_y + 1, "*", 1, fg, bg);
         } else if (items[i].flags & MF_COLLAPSIBLE) {
             /* Show expand/collapse arrow */
@@ -2161,7 +2483,7 @@ void draw_menu_dropdown(GameState* game) {
         } else {
             draw_text_bg(drop_x + 4, item_y + 1, " ", 1, fg, bg);
         }
-        draw_text_bg(drop_x + 16, item_y + 1, items[i].label, 13, fg, bg);
+        draw_text_bg(drop_x + 16, item_y + 1, items[i].label, 16, fg, bg);
         vis_row++;
     }
 }

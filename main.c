@@ -54,10 +54,12 @@ int main(void) {
                 break;
             } else if (sk == '2') {
                 init_game(&game);
-                if (!load_game(&game, "CITYSIM.SAV")) {
-                    /* Load failed — start new game */
-                    init_game(&game);
-                }
+                generate_terrain(&game, flash_timer);
+                game.save_mode = 1;
+                game.save_slot = 0;
+                game.save_naming = 0;
+                scan_save_slots(&game);
+                game.game_state = STATE_FILE_BROWSER;
                 break;
             } else if (sk == '3') {
                 set_text_mode();
@@ -256,7 +258,10 @@ int main(void) {
                 static unsigned char popup_was_up = 0;
                 if (game.query_popup) {
                     if (!popup_was_up) {
-                        draw_query_popup(&game);
+                        if (game.debug_mode)
+                            draw_debug_query(&game);
+                        else
+                            draw_query_popup(&game);
                         popup_was_up = 1;
                     }
                     delay(50);
@@ -505,6 +510,7 @@ int main(void) {
             }
             first_render = 1;
         } else if (game.game_state == STATE_NEWSPAPER) {
+            unsigned int news_timer = 0;
             draw_newspaper(&game);
             while (kbhit()) getch();
             while (1) {
@@ -514,6 +520,8 @@ int main(void) {
                     break;
                 }
                 delay(50);
+                news_timer += 50;
+                if (news_timer >= 60000) break; /* 60 second auto-dismiss */
             }
             /* If budget pending, show it next */
             if (game.pending_budget) {
@@ -521,6 +529,127 @@ int main(void) {
                 game.game_state = STATE_BUDGET;
             } else {
                 game.game_state = STATE_CITY_VIEW;
+            }
+            first_render = 1;
+        } else if (game.game_state == STATE_FILE_BROWSER) {
+            draw_file_browser(&game);
+            while (kbhit()) getch();
+            while (1) {
+                if (kbhit()) {
+                    int k = getch();
+                    if (k == 0 || k == 0xE0) {
+                        k = getch();
+                        if (game.save_naming) {
+                            /* ignore extended keys while typing */
+                        } else if (k == 72) { /* Up */
+                            if (game.save_slot > 0) game.save_slot--;
+                            draw_file_browser(&game);
+                        } else if (k == 80) { /* Down */
+                            if (game.save_slot < 18) game.save_slot++;
+                            draw_file_browser(&game);
+                        }
+                    } else if (k == 27) { /* ESC */
+                        if (game.save_naming) {
+                            game.save_naming = 0;
+                            draw_file_browser(&game);
+                        } else {
+                            game.game_state = STATE_CITY_VIEW;
+                            break;
+                        }
+                    } else if (k == 13) { /* Enter */
+                        if (game.save_naming) {
+                            /* Confirm save */
+                            char fname[16];
+                            game.save_input[game.save_input_len] = '\0';
+                            sprintf(fname, "CITYSIM.S%02d", game.save_slot + 1);
+                            save_game(&game, fname, game.save_input);
+                            game.game_state = STATE_CITY_VIEW;
+                            break;
+                        } else if (game.save_mode == 0) {
+                            /* Save: enter naming mode */
+                            int si;
+                            game.save_naming = 1;
+                            /* Pre-fill with existing name if any */
+                            if (game.save_exists[game.save_slot]) {
+                                for (si = 0; si < 25 && game.save_names[game.save_slot][si]; si++)
+                                    game.save_input[si] = game.save_names[game.save_slot][si];
+                                game.save_input[si] = '\0';
+                                game.save_input_len = (unsigned char)si;
+                            } else {
+                                game.save_input[0] = '\0';
+                                game.save_input_len = 0;
+                            }
+                            draw_file_browser(&game);
+                        } else {
+                            /* Load: load selected slot */
+                            if (game.save_exists[game.save_slot]) {
+                                char fname[16];
+                                sprintf(fname, "CITYSIM.S%02d", game.save_slot + 1);
+                                if (load_game(&game, fname)) {
+                                    game.game_state = STATE_CITY_VIEW;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (game.save_naming) {
+                        /* Text input for save name */
+                        if (k == 8) { /* Backspace */
+                            if (game.save_input_len > 0) {
+                                game.save_input_len--;
+                                game.save_input[game.save_input_len] = '\0';
+                            }
+                            draw_file_browser(&game);
+                        } else if (k >= 32 && k <= 126 && game.save_input_len < 25) {
+                            game.save_input[game.save_input_len] = (char)k;
+                            game.save_input_len++;
+                            game.save_input[game.save_input_len] = '\0';
+                            draw_file_browser(&game);
+                        }
+                    }
+                }
+                delay(50);
+            }
+            first_render = 1;
+        } else if (game.game_state == STATE_SPLASH) {
+            /* New Game from menu — re-enter splash/difficulty flow */
+            unsigned int entropy = 0;
+            draw_splash_screen();
+            while (kbhit()) getch();
+            while (1) {
+                entropy++;
+                if (kbhit()) {
+                    int sk = getch();
+                    if (sk == '1') {
+                        init_game(&game);
+                        draw_difficulty_screen();
+                        while (1) {
+                            entropy++;
+                            if (kbhit()) {
+                                int dk = getch();
+                                if (dk == '1') { game.difficulty = DIFFICULTY_EASY;   break; }
+                                if (dk == '2') { game.difficulty = DIFFICULTY_MEDIUM; break; }
+                                if (dk == '3') { game.difficulty = DIFFICULTY_HARD;   break; }
+                            }
+                            delay(50);
+                        }
+                        generate_terrain(&game, entropy);
+                        game.game_state = STATE_CITY_VIEW;
+                        break;
+                    } else if (sk == '2') {
+                        init_game(&game);
+                        generate_terrain(&game, entropy);
+                        game.save_mode = 1;
+                        game.save_slot = 0;
+                        game.save_naming = 0;
+                        scan_save_slots(&game);
+                        game.game_state = STATE_FILE_BROWSER;
+                        break;
+                    } else if (sk == '3' || sk == 27) {
+                        game.game_state = STATE_CITY_VIEW;
+                        break;
+                    }
+                }
+                delay(50);
             }
             first_render = 1;
         }

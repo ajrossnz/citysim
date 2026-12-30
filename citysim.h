@@ -55,6 +55,7 @@
 #define STATE_SPLASH 4
 #define STATE_BUDGET 5
 #define STATE_NEWSPAPER 6
+#define STATE_FILE_BROWSER 7
 
 /* Difficulty Levels */
 #define DIFFICULTY_EASY   0
@@ -201,6 +202,18 @@ typedef struct {
     /* Newspaper state */
     unsigned char pending_budget;   /* 1=budget screen needs showing */
     unsigned char pending_newspaper;/* 1=newspaper needs showing */
+    unsigned char debug_mode;       /* 1=advanced query tool active */
+    unsigned char last_news_filler; /* cached random filler story index */
+    unsigned int last_month_idx;    /* year*12+month at last month-end */
+
+    /* File browser state */
+    unsigned char save_mode;        /* 0=save, 1=load */
+    unsigned char save_slot;        /* selected slot 0-19 */
+    unsigned char save_naming;      /* 1=typing name for save */
+    unsigned char save_input_len;   /* current input length */
+    char save_input[26];            /* name being typed (25 chars + null) */
+    char save_names[19][26];        /* cached slot names */
+    unsigned char save_exists[19];  /* 1=slot has a valid save file */
 } GameState;
 
 /* Road/rail tile selection table entry */
@@ -243,10 +256,12 @@ void draw_text(int x, int y, const char* text, unsigned char color);
 void draw_number(int x, int y, long num, unsigned char color);
 void draw_char(int x, int y, char c, unsigned char color);
 void draw_query_popup(GameState* game);
+void draw_debug_query(GameState* game);
 void draw_newspaper(GameState* game);
 void draw_help_screen(void);
 void draw_about_screen(GameState* game);
 void draw_budget_screen(GameState* game);
+void draw_file_browser(GameState* game);
 void draw_splash_screen(void);
 void draw_difficulty_screen(void);
 unsigned char get_tile_color(unsigned char tile_type);
@@ -294,8 +309,9 @@ void handle_menu_input(GameState* game, int key, int extended);
 void place_tile(GameState* game, unsigned short x, unsigned short y, unsigned char type);
 void bulldoze_tile(GameState* game, unsigned short x, unsigned short y);
 int get_tile_cost(unsigned char type);
-int save_game(GameState* game, const char* filename);
+int save_game(GameState* game, const char* filename, const char* slot_name);
 int load_game(GameState* game, const char* filename);
+void scan_save_slots(GameState* game);
 void calculate_human_activity(GameState* game, Human* human);
 const char* get_activity_name(unsigned char activity);
 const char* get_tile_name(unsigned char type);
