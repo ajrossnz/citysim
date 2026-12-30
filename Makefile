@@ -3,7 +3,7 @@
 
 CC = wcc386
 LINK = wlink
-CFLAGS = -bt=dos -6r -fp6 -ox -s -w4 -e25 -fo=$^@
+CFLAGS = -bt=dos -3r -fp3 -ox -ot -s -w4 -e25 -fo=$^@
 LDFLAGS = system dos4g
 
 OBJS = main.obj graphics.obj game.obj

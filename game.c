@@ -1,7 +1,13 @@
 #include "citysim.h"
 
-#define IS_ZONE(t) ((t) == TILE_RESIDENTIAL || (t) == TILE_COMMERCIAL || (t) == TILE_INDUSTRIAL)
 #define IS_3X3(t) (IS_ZONE(t) || (t) == TILE_POWER_PLANT || (t) == TILE_POLICE || (t) == TILE_FIRE || (t) == TILE_HOSPITAL)
+
+static void recentre_scroll(GameState* game);
+static void split_date(unsigned int game_day, unsigned int *year, int *month, int *day);
+static int service_cover(unsigned int buildings, unsigned char funding, unsigned int population);
+static void pick_workplace(GameState *game, Human *human);
+static int hospital_cover(const GameState *game);
+static int school_cover(const GameState *game);
 
 /* ---- Mouse driver (INT 33h) ---- */
 
@@ -19,6 +25,13 @@ void mouse_read(MouseState* ms) {
     ms->buttons = (unsigned char)(regs.x.ebx & 0x07);
     ms->pixel_x = (unsigned short)(regs.x.ecx);
     ms->pixel_y = (unsigned short)(regs.x.edx);
+
+    /* Function 5: presses since the last call.  Unlike polling the button
+     * state, this cannot miss a click made during a slow frame. */
+    regs.x.eax = 0x0005;
+    regs.x.ebx = 0;
+    int386(0x33, &regs, &regs);
+    ms->clicked = (regs.x.ebx & 0xFFFF) != 0;
 }
 
 void mouse_show(void) {
@@ -36,8 +49,10 @@ void mouse_hide(void) {
 static unsigned int seed = 12345;
 
 unsigned int rand_range(unsigned int min, unsigned int max) {
+    /* Use the high bits: the low bits of this generator repeat with a very
+     * short period (bit 0 simply alternates).  Ranges must stay below 65536. */
     seed = seed * 1103515245 + 12345;
-    return min + (seed % (max - min + 1));
+    return min + (((seed >> 16) * (max - min + 1)) >> 16);
 }
 
 const char* name_prefixes[] = {
@@ -69,34 +84,11 @@ void format_date(unsigned int game_day, char *buf) {
         "Jan","Feb","Mar","Apr","May","Jun",
         "Jul","Aug","Sep","Oct","Nov","Dec"
     };
-    static const int mon_days[] = {
-        31,28,31,30,31,30,31,31,30,31,30,31
-    };
-    unsigned int year = 1900;
-    unsigned int days_left = game_day;
-    int dow = (int)(game_day % 7);  /* 0=Mon since 1 Jan 1900 was Monday */
-    int leap, yd, m, md;
+    unsigned int year;
+    int month, day;
 
-    /* Find year */
-    while (1) {
-        leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-        yd = 365 + leap;
-        if (days_left < (unsigned int)yd) break;
-        days_left -= yd;
-        year++;
-    }
-
-    /* Find month */
-    leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-    for (m = 0; m < 12; m++) {
-        md = mon_days[m] + (m == 1 && leap ? 1 : 0);
-        if (days_left < (unsigned int)md) break;
-        days_left -= md;
-    }
-    if (m >= 12) m = 11;
-
-    sprintf(buf, "%s %u %s %u", day_names[dow],
-            (unsigned)(days_left + 1), mon_names[m], year);
+    split_date(game_day, &year, &month, &day);
+    sprintf(buf, "%s %d %s %u", day_names[game_day % 7], day, mon_names[month], year);
 }
 
 const char* get_activity_name(unsigned char activity) {
@@ -211,7 +203,7 @@ static void do_river(GameState *game, int sx, int sy,
 
 void generate_terrain(GameState* game, unsigned int entropy) {
     int i, j;
-    int cx, cy, river_dir;
+    int cx, cy, river_dir, count;
 
     /* Seed: combine caller entropy with PIT timer for true randomness */
     seed = entropy ^ ((unsigned int)inp(0x40) << 8) ^ (unsigned int)inp(0x40);
@@ -231,11 +223,12 @@ void generate_terrain(GameState* game, unsigned int entropy) {
     do_river(game, cx, cy, (river_dir + 4) % 8, 4);
 
     /* Small tributary from center in a different direction */
-    river_dir = (int)rand_range(0, 3) * 2;
+    river_dir = (river_dir + (rand_range(0, 1) ? 2 : 6)) % 8;
     do_river(game, cx, cy, river_dir, 2);
 
     /* Scatter woods clusters; first 8 near center */
-    for (i = 0; i < (int)rand_range(40, 80); i++) {
+    count = (int)rand_range(40, 80);
+    for (i = 0; i < count; i++) {
         int cx, cy;
         int radius = (int)rand_range(4, 15);
         if (i < 8) {
@@ -255,7 +248,8 @@ void generate_terrain(GameState* game, unsigned int entropy) {
     }
 
     /* Scatter dirt patches; first 3 near center */
-    for (i = 0; i < (int)rand_range(10, 25); i++) {
+    count = (int)rand_range(10, 25);
+    for (i = 0; i < count; i++) {
         int cx, cy;
         int radius = (int)rand_range(3, 8);
         if (i < 3) {
@@ -273,32 +267,24 @@ void generate_terrain(GameState* game, unsigned int entropy) {
                 game->map[wy][wx].type = TILE_DIRT;
         }
     }
+    map_reloaded(game);
+}
+
+/* Choose the difficulty of a new city, which also sets the starting funds */
+void set_difficulty(GameState* game, unsigned char difficulty) {
+    static const long start_funds[] = { 50000L, 30000L, 15000L };
+    game->difficulty = difficulty;
+    game->funds = start_funds[difficulty < 3 ? difficulty : 1];
 }
 
 void init_game(GameState* game) {
-    int x, y;
-    
-    memset(game, 0, sizeof(GameState));
-    
-    /* Initialize map with grass */
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            game->map[y][x].type = TILE_GRASS;
-            game->map[y][x].population = 0;
-            game->map[y][x].power = 0;
-            game->map[y][x].water = 0;
-            game->map[y][x].development = 0;
-            game->map[y][x].pollution = 0;
-        }
-    }
-    /* Starting funds — varies by difficulty */
-    game->funds = 50000;
+    memset(game, 0, sizeof(GameState));     /* TILE_GRASS is 0 */
+    set_difficulty(game, DIFFICULTY_EASY);
     game->game_time = 8;  /* Start at 8 AM */
     game->game_day = 0;   /* Day 0 = Monday 1 Jan 1900 */
     game->current_tool = TILE_RESIDENTIAL;
     game->current_density = 2; /* High density default */
     game->game_state = STATE_CITY_VIEW;
-    game->difficulty = DIFFICULTY_EASY;
     game->city_tax = DEFAULT_TAX_RATE;
     game->game_speed = 2; /* Normal */
     game->fund_police = 100;
@@ -332,8 +318,7 @@ void spawn_human(GameState* game, unsigned short x, unsigned short y) {
     human->activity = ACTIVITY_SLEEPING;
     human->home_x = x;
     human->home_y = y;
-    human->work_x = rand_range(0, MAP_WIDTH - 1);
-    human->work_y = rand_range(0, MAP_HEIGHT - 1);
+    pick_workplace(game, human);
     human->happiness = rand_range(50, 80);
     human->health = rand_range(60, 90);
     human->wealth = rand_range(30, 70);
@@ -346,7 +331,7 @@ void calculate_human_activity(GameState* game, Human* human) {
     unsigned int hour = game->game_time % 24;
     
     /* Simple activity schedule based on time of day */
-    if (hour >= 0 && hour < 6) {
+    if (hour < 6) {
         human->activity = ACTIVITY_SLEEPING;
         human->x = human->home_x;
         human->y = human->home_y;
@@ -358,6 +343,11 @@ void calculate_human_activity(GameState* game, Human* human) {
         human->activity = ACTIVITY_TRAVELING;
     } else if (hour >= 9 && hour < 17) {
         human->activity = ACTIVITY_WORKING;
+        if (human->work_x == human->home_x && human->work_y == human->home_y) {
+            /* Unemployed: look for a job each morning */
+            human->activity = ACTIVITY_LEISURE;
+            if (hour == 9) pick_workplace(game, human);
+        }
         human->x = human->work_x;
         human->y = human->work_y;
     } else if (hour >= 17 && hour < 18) {
@@ -378,1312 +368,1007 @@ void calculate_human_activity(GameState* game, Human* human) {
         human->y = human->home_y;
     }
     
-    /* Random small movement when traveling */
+    /* On the way to work in the morning, home in the evening */
     if (human->activity == ACTIVITY_TRAVELING) {
-        if (rand_range(0, 10) < 5) {
-            if (human->x < human->work_x && human->x < MAP_WIDTH - 1)
-                human->x++;
-            else if (human->x > human->work_x && human->x > 0)
-                human->x--;
-            
-            if (human->y < human->work_y && human->y < MAP_HEIGHT - 1)
-                human->y++;
-            else if (human->y > human->work_y && human->y > 0)
-                human->y--;
-        }
+        unsigned short to_x = hour < 12 ? human->work_x : human->home_x;
+        unsigned short to_y = hour < 12 ? human->work_y : human->home_y;
+        human->x = (unsigned short)((human->x + to_x) / 2);
+        human->y = (unsigned short)((human->y + to_y) / 2);
     }
+}
+
+/* Move a rating one step towards a goal */
+static void drift(unsigned char *rating, int goal) {
+    if (*rating < goal) (*rating)++;
+    else if (*rating > goal) (*rating)--;
 }
 
 void update_humans(GameState* game) {
     unsigned int i;
-    
+    int health_goal = 60 + hospital_cover(game) * 40 / 100;
+    int education_goal = 40 + school_cover(game) * 60 / 100;
+
     for (i = 0; i < game->num_humans; i++) {
-        calculate_human_activity(game, &game->humans[i]);
-        
-        /* Slowly adjust happiness based on city conditions */
-        if (rand_range(0, 100) < 5) {
-            Tile* home_tile = &game->map[game->humans[i].home_y][game->humans[i].home_x];
-            
-            if (home_tile->power && home_tile->water) {
-                if (game->humans[i].happiness < 100)
-                    game->humans[i].happiness++;
+        Human *h = &game->humans[i];
+        const Tile *home = &game->map[h->home_y][h->home_x];
+        int mood;
+
+        calculate_human_activity(game, h);
+        if (rand_range(0, 99) >= 5) continue;
+
+        /* Ratings follow the conditions at home */
+        mood = 50 + (home->power ? 20 : -30) + (home->water ? 15 : 0) +
+               (game->city_tax <= 7 ? 15 : 0);
+        if (home->pollution > 50) mood -= 20;
+        if (home->crime > 50) mood -= 20;
+        if (h->work_x == h->home_x && h->work_y == h->home_y) mood -= 10;
+        drift(&h->happiness, mood < 0 ? 0 : mood);
+        drift(&h->health, home->pollution > 50 ? health_goal - 40 : health_goal);
+        drift(&h->education, education_goal);
+    }
+}
+
+
+/* ---- City index ----
+ *
+ * The map holds 262144 tiles, far too many to scan every hour on a 386.
+ * Instead we keep the bounding box of everything the player has built and a
+ * list of the zones and service buildings in it.  Both are derived from the
+ * map; editing the map only marks them stale (see touch_map).
+ */
+#define EFFECT_RADIUS 12                     /* furthest any building reaches */
+#define MAX_BLOCKS ((MAP_WIDTH / 3) * (MAP_HEIGHT / 3))
+#define TILE_AT(g, i) (&(g)->map[0][0] + (i))
+
+static int built_x0, built_y0, built_x1, built_y1;
+static int index_stale;
+
+/* Anchor positions (y * MAP_WIDTH + x).  Zones fill the array from the front,
+ * power plants and police stations from the back. */
+static unsigned int block_list[MAX_BLOCKS];
+static unsigned char zone_pop[MAX_BLOCKS];   /* occupied cells per zone, 0-9 */
+static int num_zones, num_services;
+
+static unsigned int num_roads, num_police, num_fire, num_hospitals, num_schools;
+static unsigned long density_total;          /* summed over occupied cells */
+static long tax_carry;                       /* tax smaller than a dollar */
+static unsigned int tick_counter;
+
+static int is_terrain(unsigned char type) {
+    return type == TILE_GRASS || type == TILE_WOODS || type == TILE_RIVER ||
+           type == TILE_DIRT || type == TILE_WATER;
+}
+
+/* Width of a square building, 1 for everything else */
+static int block_size(unsigned char type) {
+    return type == TILE_AIRPORT ? 6 : IS_3X3(type) ? 3 : 1;
+}
+
+static int is_road(const Tile *t) {
+    return t->type == TILE_ROAD ||
+           (t->type == TILE_POWER_LINE && t->development == TILE_ROAD);
+}
+
+/* Note that the player changed the map in the given area */
+static void touch_map(GameState *game, int x0, int y0, int x1, int y1) {
+    if (x0 < built_x0) built_x0 = x0;
+    if (y0 < built_y0) built_y0 = y0;
+    if (x1 > built_x1) built_x1 = x1;
+    if (y1 > built_y1) built_y1 = y1;
+    index_stale = 1;
+    game->view_dirty = 1;
+}
+
+/* The built area grown by a margin and clipped to the map */
+static void built_area(int margin, int *x0, int *y0, int *x1, int *y1) {
+    *x0 = built_x0 > margin ? built_x0 - margin : 0;
+    *y0 = built_y0 > margin ? built_y0 - margin : 0;
+    *x1 = built_x1 + margin < MAP_WIDTH ? built_x1 + margin : MAP_WIDTH - 1;
+    *y1 = built_y1 + margin < MAP_HEIGHT ? built_y1 + margin : MAP_HEIGHT - 1;
+}
+
+static int count_zone(const GameState *game, int x, int y) {
+    const Tile *t = &game->map[y][x];
+    int r, n = 0;
+    for (r = 0; r < 3; r++, t += MAP_WIDTH)
+        n += (t[0].population != 0) + (t[1].population != 0) + (t[2].population != 0);
+    return n;
+}
+
+/* Recalculate city totals from the zone list */
+static void total_zones(GameState *game) {
+    int i;
+    game->population = 0;
+    game->r_pop = game->c_pop = game->i_pop = 0;
+    density_total = 0;
+    for (i = 0; i < num_zones; i++) {
+        const Tile *t = TILE_AT(game, block_list[i]);
+        unsigned int n = zone_pop[i];
+        if (!n) continue;
+        density_total += n * t->density;
+        if (t->type == TILE_RESIDENTIAL) {
+            game->r_pop += n;
+            game->population += ZONE_RESIDENTS(n);
+        } else if (t->type == TILE_COMMERCIAL) {
+            game->c_pop += n;
+        } else {
+            game->i_pop += n;
+        }
+    }
+}
+
+static void rebuild_index(GameState *game) {
+    int x, y, x0, y0, x1, y1, r, c;
+
+    index_stale = 0;
+    num_zones = num_services = 0;
+    num_roads = num_police = num_fire = num_hospitals = num_schools = 0;
+
+    built_area(EFFECT_RADIUS, &x0, &y0, &x1, &y1);
+    for (y = y0; y <= y1; y++) {
+        Tile *t = &game->map[y][x0];
+        for (x = x0; x <= x1; x++, t++) t->water = 0;
+    }
+
+    for (y = built_y0; y <= built_y1; y++) {
+        Tile *t = &game->map[y][built_x0];
+        for (x = built_x0; x <= built_x1; x++, t++) {
+            switch (t->type) {
+                case TILE_RAIL:
+                case TILE_ROAD:
+                    num_roads++;
+                    break;
+                case TILE_POWER_LINE:
+                    if (t->development) num_roads++;
+                    break;
+                case TILE_SCHOOL:
+                    num_schools++;
+                    break;
+                case TILE_WATER_PUMP:
+                    for (r = -5; r <= 5; r++)
+                        for (c = -5; c <= 5; c++)
+                            if (y + r >= 0 && y + r < MAP_HEIGHT &&
+                                x + c >= 0 && x + c < MAP_WIDTH)
+                                game->map[y + r][x + c].water = 1;
+                    break;
+                case TILE_RESIDENTIAL:
+                case TILE_COMMERCIAL:
+                case TILE_INDUSTRIAL:
+                case TILE_POWER_PLANT:
+                case TILE_POLICE:
+                case TILE_FIRE:
+                case TILE_HOSPITAL:
+                    if (t->development != 0 || x > MAP_WIDTH - 3 ||
+                        y > MAP_HEIGHT - 3 ||
+                        num_zones + num_services >= MAX_BLOCKS)
+                        break;
+                    if (IS_ZONE(t->type)) {
+                        zone_pop[num_zones] = (unsigned char)count_zone(game, x, y);
+                        block_list[num_zones++] = y * MAP_WIDTH + x;
+                        break;
+                    }
+                    if (t->type == TILE_FIRE) num_fire++;
+                    else if (t->type == TILE_HOSPITAL) num_hospitals++;
+                    else {
+                        if (t->type == TILE_POLICE) num_police++;
+                        num_services++;
+                        block_list[MAX_BLOCKS - num_services] = y * MAP_WIDTH + x;
+                    }
+                    break;
+            }
+        }
+    }
+    total_zones(game);
+}
+
+/* ---- Power ---- */
+
+/* Ring buffer for the flood fill; only the frontier is ever queued */
+#define POWER_QUEUE 16384
+static unsigned int power_queue[POWER_QUEUE];
+static unsigned int power_head, power_tail;
+
+static void power_push(int x, int y) {
+    if (power_tail - power_head < POWER_QUEUE)
+        power_queue[power_tail++ % POWER_QUEUE] = y * MAP_WIDTH + x;
+}
+
+/* Bring power to a tile.  Lines and buildings pass it on. */
+static void energise(GameState *game, int x, int y) {
+    Tile *t;
+    int size, r, c;
+
+    if (x < 0 || y < 0 || x >= MAP_WIDTH || y >= MAP_HEIGHT) return;
+    t = &game->map[y][x];
+    if (t->power) return;
+
+    size = block_size(t->type);
+    if (size > 1) {
+        x -= t->development % size;
+        y -= t->development / size;
+        if (x < 0 || y < 0 || x + size > MAP_WIDTH || y + size > MAP_HEIGHT) return;
+        for (r = 0; r < size; r++)
+            for (c = 0; c < size; c++)
+                game->map[y + r][x + c].power = 1;
+        power_push(x, y);
+    } else if (t->type == TILE_POWER_LINE) {
+        t->power = 1;
+        power_push(x, y);
+    } else if (t->type == TILE_SCHOOL || t->type == TILE_WATER_PUMP) {
+        t->power = 1;
+    }
+}
+
+static void update_power(GameState *game) {
+    int x, y, i;
+
+    for (y = built_y0; y <= built_y1; y++) {
+        Tile *t = &game->map[y][built_x0];
+        for (x = built_x0; x <= built_x1; x++, t++) t->power = 0;
+    }
+
+    power_head = power_tail = 0;
+    for (i = 1; i <= num_services; i++) {
+        unsigned int pos = block_list[MAX_BLOCKS - i];
+        if (TILE_AT(game, pos)->type == TILE_POWER_PLANT)
+            energise(game, pos % MAP_WIDTH, pos / MAP_WIDTH);
+
+        /* Spread as we go, so that the queue never holds every plant */
+        while (power_head != power_tail) {
+            int size;
+            pos = power_queue[power_head++ % POWER_QUEUE];
+            x = pos % MAP_WIDTH;
+            y = pos / MAP_WIDTH;
+            size = block_size(TILE_AT(game, pos)->type);
+            if (size == 1) {
+                energise(game, x, y - 1);
+                energise(game, x, y + 1);
+                energise(game, x - 1, y);
+                energise(game, x + 1, y);
             } else {
-                if (game->humans[i].happiness > 0)
-                    game->humans[i].happiness--;
-            }
-            
-            /* Pollution affects health */
-            if (home_tile->pollution > 50) {
-                if (game->humans[i].health > 0)
-                    game->humans[i].health--;
-            } else if (game->humans[i].health < 100) {
-                game->humans[i].health++;
-            }
-        }
-    }
-}
-
-/*
- * Find the anchor (top-left, development==0) of a 3x3 zone given any
- * tile within it.  Returns 1 and sets ax/ay on success, 0 on failure.
- */
-static int find_zone_anchor(GameState *game, unsigned short x, unsigned short y,
-                            unsigned short *ax, unsigned short *ay) {
-    unsigned char dev = game->map[y][x].development;
-    int r = dev / 3;
-    int c = dev % 3;
-    if (x < c || y < r) return 0;
-    *ax = x - c;
-    *ay = y - r;
-    return 1;
-}
-
-void update_tile_services(GameState* game) {
-    int x, y, dx, dy, r, c;
-    static unsigned int queue[4096];
-    int head, tail;
-    unsigned short qx, qy, nx, ny;
-    unsigned short ax, ay;
-    unsigned char t;
-    static unsigned int pollution_timer = 0;
-    int do_pollution;
-
-    pollution_timer++;
-    do_pollution = (pollution_timer >= 6);
-    if (do_pollution) pollution_timer = 0;
-
-    /* Reset services in a single pass */
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            game->map[y][x].power = 0;
-            game->map[y][x].water = 0;
-            if (do_pollution) {
-                game->map[y][x].pollution = 0;
-                game->map[y][x].crime = 0;
-            }
-        }
-    }
-
-    /* --- Power: BFS through power lines from power plants --- */
-    head = 0;
-    tail = 0;
-
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            if (game->map[y][x].type == TILE_GRASS) continue;
-            if (game->map[y][x].type == TILE_POWER_PLANT &&
-                game->map[y][x].development == 0) {
-                /* Mark all 9 plant tiles powered */
-                for (r = 0; r < 3; r++) {
-                    for (c = 0; c < 3; c++) {
-                        if (y + r < MAP_HEIGHT && x + c < MAP_WIDTH)
-                            game->map[y + r][x + c].power = 1;
-                    }
-                }
-                /* Energise adjacent tiles on the perimeter */
-                for (r = -1; r <= 3; r++) {
-                    for (c = -1; c <= 3; c++) {
-                        if (r >= 0 && r <= 2 && c >= 0 && c <= 2)
-                            continue;  /* skip interior */
-                        ny = y + r;
-                        nx = x + c;
-                        if (ny >= MAP_HEIGHT || nx >= MAP_WIDTH)
-                            continue;
-                        t = game->map[ny][nx].type;
-                        if (t == TILE_POWER_LINE && !game->map[ny][nx].power &&
-                            tail < 4096) {
-                            game->map[ny][nx].power = 1;
-                            queue[tail++] = (unsigned int)ny * MAP_WIDTH + nx;
-                        } else if (IS_3X3(t) && !game->map[ny][nx].power) {
-                            if (find_zone_anchor(game, nx, ny, &ax, &ay)) {
-                                int zr, zc;
-                                for (zr = 0; zr < 3; zr++)
-                                    for (zc = 0; zc < 3; zc++)
-                                        if (ay + zr < MAP_HEIGHT && ax + zc < MAP_WIDTH)
-                                            game->map[ay + zr][ax + zc].power = 1;
-                            }
-                        } else if (t != TILE_POWER_PLANT && t != TILE_GRASS &&
-                                   t != TILE_ROAD && t != TILE_RAIL &&
-                                   t != TILE_WATER && !game->map[ny][nx].power) {
-                            game->map[ny][nx].power = 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /* BFS through power lines AND conducting zones/buildings.
-     * When we reach a power line, enqueue it.
-     * When we reach a zone tile, power the whole 3x3 zone and enqueue
-     * the anchor so the BFS continues from the zone's perimeter. */
-    while (head < tail) {
-        unsigned char qt;
-        qy = (unsigned short)(queue[head] / MAP_WIDTH);
-        qx = (unsigned short)(queue[head] % MAP_WIDTH);
-        head++;
-        qt = game->map[qy][qx].type;
-
-        if (qt == TILE_POWER_LINE) {
-            /* Power line: check 4 cardinal neighbors */
-            for (dx = -1; dx <= 1; dx++) {
-                for (dy = -1; dy <= 1; dy++) {
-                    if ((dx == 0) == (dy == 0)) continue;
-                    nx = qx + dx;
-                    ny = qy + dy;
-                    if (nx >= MAP_WIDTH || ny >= MAP_HEIGHT) continue;
-                    if (game->map[ny][nx].power) continue;
-                    if (tail >= 4096) continue;
-                    t = game->map[ny][nx].type;
-                    if (t == TILE_POWER_LINE) {
-                        game->map[ny][nx].power = 1;
-                        queue[tail++] = (unsigned int)ny * MAP_WIDTH + nx;
-                    } else if (IS_3X3(t)) {
-                        if (find_zone_anchor(game, nx, ny, &ax, &ay) &&
-                            !game->map[ay][ax].power) {
-                            for (r = 0; r < 3; r++)
-                                for (c = 0; c < 3; c++)
-                                    if (ay+r < MAP_HEIGHT && ax+c < MAP_WIDTH)
-                                        game->map[ay+r][ax+c].power = 1;
-                            /* Enqueue anchor — BFS will probe zone perimeter */
-                            queue[tail++] = (unsigned int)ay * MAP_WIDTH + ax;
-                        }
-                    } else if (t != TILE_GRASS && t != TILE_ROAD &&
-                               t != TILE_RAIL && t != TILE_WATER &&
-                               t != TILE_POWER_PLANT) {
-                        game->map[ny][nx].power = 1;
-                    }
-                }
-            }
-        } else if (IS_3X3(qt)) {
-            /* Zone anchor: check the 12 perimeter cells around 3x3 */
-            int pr, pc;
-            for (pr = -1; pr <= 3; pr++) {
-                for (pc = -1; pc <= 3; pc++) {
-                    if (pr >= 0 && pr <= 2 && pc >= 0 && pc <= 2) continue;
-                    nx = qx + pc;
-                    ny = qy + pr;
-                    if (nx >= MAP_WIDTH || ny >= MAP_HEIGHT) continue;
-                    if (game->map[ny][nx].power) continue;
-                    if (tail >= 4096) continue;
-                    t = game->map[ny][nx].type;
-                    if (t == TILE_POWER_LINE) {
-                        game->map[ny][nx].power = 1;
-                        queue[tail++] = (unsigned int)ny * MAP_WIDTH + nx;
-                    } else if (IS_3X3(t)) {
-                        if (find_zone_anchor(game, nx, ny, &ax, &ay) &&
-                            !game->map[ay][ax].power) {
-                            for (r = 0; r < 3; r++)
-                                for (c = 0; c < 3; c++)
-                                    if (ay+r < MAP_HEIGHT && ax+c < MAP_WIDTH)
-                                        game->map[ay+r][ax+c].power = 1;
-                            queue[tail++] = (unsigned int)ay * MAP_WIDTH + ax;
-                        }
-                    } else if (t != TILE_GRASS && t != TILE_ROAD &&
-                               t != TILE_RAIL && t != TILE_WATER &&
-                               t != TILE_POWER_PLANT) {
-                        game->map[ny][nx].power = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    /* --- Water: radius-based from water pumps --- */
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            if (game->map[y][x].type != TILE_WATER_PUMP) continue;
-            if (game->map[y][x].type == TILE_WATER_PUMP) {
-                for (dy = -5; dy <= 5; dy++) {
-                    for (dx = -5; dx <= 5; dx++) {
-                        if (y + dy >= 0 && y + dy < MAP_HEIGHT &&
-                            x + dx >= 0 && x + dx < MAP_WIDTH) {
-                            game->map[y + dy][x + dx].water = 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /* --- Pollution: only recalculate every 6 hours --- */
-    if (do_pollution) {
-        /* Pollution was already reset to 0 in the combined reset loop above */
-        for (y = 0; y < MAP_HEIGHT; y++) {
-            for (x = 0; x < MAP_WIDTH; x++) {
-                int base = 0, radius = 0;
-                t = game->map[y][x].type;
-                if (t == TILE_GRASS) continue;
-
-                if (t == TILE_INDUSTRIAL && game->map[y][x].development == 0 &&
-                    game->map[y][x].population > 0) {
-                    /* Scale by density: low=40, med=60, high=80 */
-                    base = 40 + game->map[y][x].density * 20;
-                    radius = 4 + game->map[y][x].density * 2;
-                } else if (t == TILE_POWER_PLANT && game->map[y][x].development == 0) {
-                    base = 60; radius = 10;
-                } else if (t == TILE_ROAD) {
-                    base = 10; radius = 2;
-                } else if ((t == TILE_RESIDENTIAL || t == TILE_COMMERCIAL) &&
-                           game->map[y][x].development == 0 &&
-                           game->map[y][x].population > 0) {
-                    base = 3; radius = 1;
-                }
-
-                if (base > 0) {
-                    for (dy = -radius; dy <= radius; dy++) {
-                        for (dx = -radius; dx <= radius; dx++) {
-                            int ny2 = y + dy, nx2 = x + dx;
-                            int dist, contrib;
-                            unsigned int val;
-                            if (ny2 < 0 || ny2 >= MAP_HEIGHT || nx2 < 0 || nx2 >= MAP_WIDTH)
-                                continue;
-                            dist = abs(dx) + abs(dy);
-                            if (dist > radius) continue;
-                            contrib = base - (base * dist / radius);
-                            val = (unsigned int)game->map[ny2][nx2].pollution + contrib;
-                            game->map[ny2][nx2].pollution = (val > 255) ? 255 : (unsigned char)val;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Crime: base crime from population density, reduced by police */
-        for (y = 0; y < MAP_HEIGHT; y++) {
-            for (x = 0; x < MAP_WIDTH; x++) {
-                int base_crime = 0;
-                t = game->map[y][x].type;
-                if ((t == TILE_RESIDENTIAL || t == TILE_COMMERCIAL) &&
-                    game->map[y][x].development == 0 &&
-                    game->map[y][x].population > 0) {
-                    base_crime = 30 + game->map[y][x].density * 20;
-                } else if (t == TILE_INDUSTRIAL &&
-                           game->map[y][x].development == 0) {
-                    base_crime = 50;
-                }
-                if (base_crime > 0) {
-                    for (dy = -2; dy <= 2; dy++) {
-                        for (dx = -2; dx <= 2; dx++) {
-                            int ny2 = y + dy, nx2 = x + dx;
-                            int dist, contrib;
-                            unsigned int val;
-                            if (ny2 < 0 || ny2 >= MAP_HEIGHT || nx2 < 0 || nx2 >= MAP_WIDTH)
-                                continue;
-                            dist = abs(dx) + abs(dy);
-                            if (dist > 2) continue;
-                            contrib = base_crime - (base_crime * dist / 2);
-                            val = (unsigned int)game->map[ny2][nx2].crime + contrib;
-                            game->map[ny2][nx2].crime = (val > 255) ? 255 : (unsigned char)val;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* Police stations reduce crime in radius 12 */
-        for (y = 0; y < MAP_HEIGHT; y++) {
-            for (x = 0; x < MAP_WIDTH; x++) {
-                if (game->map[y][x].type != TILE_POLICE ||
-                    game->map[y][x].development != 0) continue;
-                if (!game->map[y][x].power) continue; /* must be powered */
-                for (dy = -12; dy <= 12; dy++) {
-                    for (dx = -12; dx <= 12; dx++) {
-                        int ny2 = y + dy, nx2 = x + dx;
-                        int dist, reduction;
-                        if (ny2 < 0 || ny2 >= MAP_HEIGHT || nx2 < 0 || nx2 >= MAP_WIDTH)
-                            continue;
-                        dist = abs(dx) + abs(dy);
-                        if (dist > 12) continue;
-                        reduction = 40 - (40 * dist / 12);
-                        if (game->map[ny2][nx2].crime > reduction)
-                            game->map[ny2][nx2].crime -= (unsigned char)reduction;
-                        else
-                            game->map[ny2][nx2].crime = 0;
-                    }
-                }
-            }
-        }
-
-        /* Parks and woods reduce pollution */
-        for (y = 0; y < MAP_HEIGHT; y++) {
-            for (x = 0; x < MAP_WIDTH; x++) {
-                if (game->map[y][x].type != TILE_PARK &&
-                    game->map[y][x].type != TILE_WOODS) continue;
-                for (dy = -4; dy <= 4; dy++) {
-                    for (dx = -4; dx <= 4; dx++) {
-                        int ny2 = y + dy, nx2 = x + dx;
-                        int dist, reduction;
-                        if (ny2 < 0 || ny2 >= MAP_HEIGHT || nx2 < 0 || nx2 >= MAP_WIDTH)
-                            continue;
-                        dist = abs(dx) + abs(dy);
-                        if (dist > 4) continue;
-                        reduction = 20 - (20 * dist / 4);
-                        if (game->map[ny2][nx2].pollution > reduction)
-                            game->map[ny2][nx2].pollution -= (unsigned char)reduction;
-                        else
-                            game->map[ny2][nx2].pollution = 0;
-                    }
+                int k;
+                for (k = -1; k <= size; k++) {
+                    energise(game, x + k, y - 1);
+                    energise(game, x + k, y + size);
+                    energise(game, x - 1, y + k);
+                    energise(game, x + size, y + k);
                 }
             }
         }
     }
 }
 
-/*
- * Micropolis-inspired tax table: index = taxEffect + gameLevel.
- * At 7% tax (default), taxEffect=7; easy=0, so index=7 → 0 (neutral).
- * Higher taxes push demand negative; lower taxes give a bonus.
- */
-static const int tax_table[] = {
-    200, 150, 120, 100, 80, 50, 30, 0, -10, -40, -100,
-    -150, -200, -250, -300, -350, -400, -450, -500, -550, -600
-};
+/* Power, water and building counts only change when the map does */
+void update_services(GameState* game) {
+    if (!index_stale) return;
+    rebuild_index(game);
+    update_power(game);
+    if (game->overlay_flags) game->view_dirty = 1;
+}
+
+/* ---- Pollution and crime ---- */
 
 /*
- * Check if a zone at (x,y) has road access within 3 tiles of its
- * perimeter.  Returns 1 if road found, 0 otherwise.  Acts as a
- * simplified traffic check (Micropolis uses full pathfinding).
+ * Add (sign > 0) or subtract an effect that falls off linearly from
+ * strength at (cx,cy) to nothing at the given radius.  field points at the
+ * pollution or crime member of map[0][0].
  */
-static int zone_has_road_access(GameState *game, int x, int y) {
+static void spread(unsigned char *field, int cx, int cy,
+                   int strength, int radius, int sign) {
+    static int effect[EFFECT_RADIUS];
+    static int last_strength = -1, last_radius = -1;
+    int d, dx, dy;
+
+    /* Most calls come in long runs for the same kind of tile */
+    if (strength != last_strength || radius != last_radius) {
+        for (d = 0; d < radius; d++)
+            effect[d] = strength - strength * d / radius;
+        last_strength = strength;
+        last_radius = radius;
+    }
+
+    if (cx >= radius && cx < MAP_WIDTH - radius &&
+        cy >= radius && cy < MAP_HEIGHT - radius) {
+        /* Away from the edges: no clipping needed */
+        for (dy = 1 - radius; dy < radius; dy++) {
+            int drop = dy < 0 ? -dy : dy;
+            int reach = radius - 1 - drop;
+            const int *e = effect + radius - 1;
+            unsigned char *p = field + ((cy + dy) * MAP_WIDTH + cx - reach) * sizeof(Tile);
+            int n = reach;
+            if (sign > 0) {
+                for (; n >= 0; n--, e--, p += sizeof(Tile)) {
+                    int v = *p + *e;
+                    *p = (unsigned char)(v > 255 ? 255 : v);
+                }
+                for (e += 2, n = reach; n > 0; n--, e++, p += sizeof(Tile)) {
+                    int v = *p + *e;
+                    *p = (unsigned char)(v > 255 ? 255 : v);
+                }
+            } else {
+                for (; n >= 0; n--, e--, p += sizeof(Tile))
+                    if (*p) *p = (unsigned char)(*p > *e ? *p - *e : 0);
+                for (e += 2, n = reach; n > 0; n--, e++, p += sizeof(Tile))
+                    if (*p) *p = (unsigned char)(*p > *e ? *p - *e : 0);
+            }
+        }
+        return;
+    }
+
+    for (dy = 1 - radius; dy < radius; dy++) {
+        int reach = radius - 1 - abs(dy);
+        int x0 = -reach, x1 = reach;
+        unsigned char *p;
+        if (cy + dy < 0 || cy + dy >= MAP_HEIGHT) continue;
+        if (cx + x0 < 0) x0 = -cx;
+        if (cx + x1 >= MAP_WIDTH) x1 = MAP_WIDTH - 1 - cx;
+        p = field + ((cy + dy) * MAP_WIDTH + cx + x0) * sizeof(Tile);
+        for (dx = x0; dx <= x1; dx++, p += sizeof(Tile)) {
+            int v = effect[abs(dy) + abs(dx)];
+            if (sign > 0) {
+                v = *p + v;
+                *p = (unsigned char)(v > 255 ? 255 : v);
+            } else {
+                *p = (unsigned char)(*p > v ? *p - v : 0);
+            }
+        }
+    }
+}
+
+void update_environment(GameState* game) {
+    unsigned char *pollution = &game->map[0][0].pollution;
+    unsigned char *crime = &game->map[0][0].crime;
+    int i, x, y, x0, y0, x1, y1;
+
+    update_services(game);
+
+    built_area(EFFECT_RADIUS, &x0, &y0, &x1, &y1);
+    for (y = y0; y <= y1; y++) {
+        Tile *t = &game->map[y][x0];
+        for (x = x0; x <= x1; x++, t++) t->pollution = t->crime = 0;
+    }
+
+    /* Occupied zones pollute and attract crime */
+    for (i = 0; i < num_zones; i++) {
+        const Tile *t = TILE_AT(game, block_list[i]);
+        if (!zone_pop[i]) continue;
+        x = block_list[i] % MAP_WIDTH;
+        y = block_list[i] / MAP_WIDTH;
+        if (t->type == TILE_INDUSTRIAL) {
+            spread(pollution, x, y, 40 + t->density * 20, 4 + t->density * 2, 1);
+            spread(crime, x, y, 50, 2, 1);
+        } else {
+            spread(pollution, x, y, 3, 1, 1);
+            spread(crime, x, y, 30 + t->density * 20, 2, 1);
+        }
+    }
+
+    /* Traffic */
+    for (y = built_y0; y <= built_y1; y++) {
+        const Tile *t = &game->map[y][built_x0];
+        for (x = built_x0; x <= built_x1; x++, t++)
+            if (is_road(t))
+                spread(pollution, x, y, 10, 2, 1);
+    }
+
+    for (i = 1; i <= num_services; i++) {
+        unsigned int pos = block_list[MAX_BLOCKS - i];
+        const Tile *t = TILE_AT(game, pos);
+        x = pos % MAP_WIDTH;
+        y = pos / MAP_WIDTH;
+        if (t->type == TILE_POWER_PLANT)
+            spread(pollution, x, y, 60, 10, 1);
+        else if (t->power && game->fund_police)
+            spread(crime, x, y, 40 * game->fund_police / 100, 12, -1);
+    }
+
+    /* Parks and woods clean the air.  Must come after all pollution. */
+    for (y = y0; y <= y1; y++) {
+        const Tile *t = &game->map[y][x0];
+        for (x = x0; x <= x1; x++, t++)
+            if (t->type == TILE_PARK || t->type == TILE_WOODS)
+                spread(pollution, x, y, 20, 4, -1);
+    }
+
+    if (game->overlay_flags) game->view_dirty = 1;
+}
+
+/* Called when the whole map was replaced (new city or load) */
+void map_reloaded(GameState* game) {
+    int x, y;
+    Tile *t = &game->map[0][0];
+
+    built_x0 = MAP_WIDTH;
+    built_y0 = MAP_HEIGHT;
+    built_x1 = built_y1 = -1;
+    for (y = 0; y < MAP_HEIGHT; y++) {
+        for (x = 0; x < MAP_WIDTH; x++, t++) {
+            t->power = t->water = t->pollution = t->crime = 0;
+            if (!is_terrain(t->type))
+                touch_map(game, x, y, x, y);
+        }
+    }
+    index_stale = 1;
+    tick_counter = 0;
+    tax_carry = 0;
+    game->view_dirty = 1;
+    update_environment(game);
+}
+
+/* ---- Demand and growth ---- */
+
+/*
+ * How well a citywide service copes, 0-100.  Each building serves 10000
+ * residents when fully funded.
+ */
+static int service_cover(unsigned int buildings, unsigned char funding,
+                         unsigned int population) {
+    long cover;
+    if (buildings > 1000) buildings = 1000;
+    if (population == 0) return buildings ? 100 : 0;
+    cover = (long)buildings * 10000L * funding / population;
+    return cover > 100 ? 100 : (int)cover;
+}
+
+static int hospital_cover(const GameState *game) {
+    return service_cover(num_hospitals, game->fund_health, game->population);
+}
+
+static int school_cover(const GameState *game) {
+    return service_cover(num_schools, game->fund_education, game->population);
+}
+
+/* Find a job in an occupied shop or factory; stay home if there is none */
+static void pick_workplace(GameState *game, Human *human) {
+    int tries;
+    human->work_x = human->home_x;
+    human->work_y = human->home_y;
+    for (tries = 0; tries < 16 && num_zones > 0; tries++) {
+        int i = (int)rand_range(0, num_zones - 1);
+        if (zone_pop[i] && TILE_AT(game, block_list[i])->type != TILE_RESIDENTIAL) {
+            human->work_x = (unsigned short)(block_list[i] % MAP_WIDTH + 1);
+            human->work_y = (unsigned short)(block_list[i] / MAP_WIDTH + 1);
+            return;
+        }
+    }
+}
+
+/*
+ * City-wide demand, after Micropolis:
+ *   residents want jobs, shops want residents (1 per 3), industry wants
+ *   workers, and everybody wants low taxes.
+ * Each ratio compares the size a sector should have with its actual size.
+ */
+void compute_valves(const GameState* game, Valves* v) {
+    /* Index = tax rate + difficulty; 7% on easy is neutral */
+    static const int tax_table[] = {
+        200, 150, 120, 100, 80, 50, 30, 0, -10, -40, -100,
+        -150, -200, -250, -300, -350, -400, -450, -500, -550, -600
+    };
+    static const int industry_growth[] = { 12, 11, 10 };    /* x10 */
+    static const int limit[3] = { 2000, 1500, 1500 };
+    long res = (long)game->r_pop;
+    long com = (long)game->c_pop;
+    long ind = (long)game->i_pop;
+    long jobs = com + ind;
+    long want;
+    int i, tax = game->city_tax + game->difficulty;
+
+    v->employment = res > 0 ? jobs * 100 / res : 100;
+    v->labor = jobs > 0 ? res * 100 / jobs : 100;
+    if (v->labor > 130) v->labor = 130;
+
+    v->ratio[0] = res > 0 ? v->employment + 2 : 130;
+
+    want = res * 100 / 3;
+    if (v->labor < 100) want = want * v->labor / 100;
+    v->ratio[1] = com > 0 ? want / com : want;
+
+    want = ind * v->labor *
+           industry_growth[game->difficulty < 3 ? game->difficulty : 1] / 10;
+    if (want < 500) want = 500;
+    v->ratio[2] = ind > 0 ? want / ind : want;
+
+    v->tax_bonus = tax_table[tax > 20 ? 20 : tax];
+    for (i = 0; i < 3; i++) {
+        long target;
+        if (v->ratio[i] > 200) v->ratio[i] = 200;
+        target = (v->ratio[i] - 100) * 15 + v->tax_bonus;
+        if (target > limit[i]) target = limit[i];
+        if (target < -limit[i]) target = -limit[i];
+        v->target[i] = (int)target;
+    }
+}
+
+/* Is there a road touching the 3x3 zone at (x,y)? */
+static int zone_has_road_access(const GameState *game, int x, int y) {
     int r, c;
-    /* Check perimeter one tile out from 3x3 zone */
     for (r = -1; r <= 3; r++) {
+        if (y + r < 0 || y + r >= MAP_HEIGHT) continue;
         for (c = -1; c <= 3; c++) {
-            int ny, nx;
-            if (r >= 0 && r <= 2 && c >= 0 && c <= 2)
-                continue;  /* skip interior */
-            ny = y + r; nx = x + c;
-            if (ny >= 0 && ny < MAP_HEIGHT && nx >= 0 && nx < MAP_WIDTH) {
-                if (game->map[ny][nx].type == TILE_ROAD)
-                    return 1;
-            }
+            if (r >= 0 && r <= 2 && c == 0) c = 3;     /* skip the zone itself */
+            if (x + c < 0 || x + c >= MAP_WIDTH) continue;
+            if (is_road(&game->map[y + r][x + c]))
+                return 1;
         }
     }
     return 0;
 }
 
 /*
- * Remove one populated sub-tile from a 3x3 zone at anchor (x,y).
- * Decrements game->population for residential zones.
- * Removes associated humans if residential.
+ * Assess the zone anchored at (x,y).  Also used by the query screens, so
+ * what they report is what the simulation does.
+ *
+ * City-wide demand decides whether a sector grows at all; the surroundings
+ * (worth roughly +/-500) decide where.
  */
-static void zone_depop_one(GameState *game, int x, int y) {
-    int r, c;
-    unsigned char ztype = game->map[y][x].type;
-    for (r = 2; r >= 0; r--) {
-        for (c = 2; c >= 0; c--) {
-            if (y + r < MAP_HEIGHT && x + c < MAP_WIDTH &&
-                game->map[y+r][x+c].population) {
-                game->map[y+r][x+c].population = 0;
-                if (ztype == TILE_RESIDENTIAL) {
-                    if (game->population >= 111)
-                        game->population -= 111;
-                    else
-                        game->population = 0;
-                }
-                return;
-            }
-        }
+void evaluate_zone(const GameState* game, int x, int y, ZoneEval* ev) {
+    const Tile *t = &game->map[y][x];
+    int clean;
+
+    ev->pop_count = count_zone(game, x, y);
+    ev->has_road = zone_has_road_access(game, x, y);
+    ev->demand = game->rci_demand[t->type - TILE_RESIDENTIAL];
+    ev->grow_chance = ev->decay_chance = 0;
+
+    clean = (int)t->pollution + t->crime / 2;
+    if (t->type == TILE_RESIDENTIAL) {
+        ev->local = (50 + t->density * 30 - clean) * 4;
+        if (t->water) ev->local += 40;
+        ev->local += hospital_cover(game) * 2 / 5;
+        ev->local += school_cover(game) * 2 / 5;
+    } else {
+        ev->local = service_cover(num_fire, game->fund_fire, game->population);
+        if (t->type == TILE_COMMERCIAL)
+            ev->local += 300 - clean * 3;
     }
+    ev->score = ev->demand + ev->local;
+
+    if (!t->power || !ev->has_road) {
+        /* Cut off: nobody moves in and people drift away */
+        ev->decay_chance = 5;
+    } else if (ev->score > 0) {
+        ev->grow_chance = 5 + ev->score / 50;
+        if (ev->grow_chance > 40) ev->grow_chance = 40;
+        /* Nobody moves into heavy smog */
+        if (t->type == TILE_RESIDENTIAL && t->pollution > 128)
+            ev->grow_chance = 0;
+    } else if (ev->score < -200) {
+        ev->decay_chance = 1 + (-ev->score - 200) / 100;
+        if (ev->decay_chance > 20) ev->decay_chance = 20;
+    }
+    if (ev->pop_count >= 9) ev->grow_chance = 0;
+    if (ev->pop_count == 0) ev->decay_chance = 0;
 }
 
-/*
- * Add one populated sub-tile to a 3x3 zone at anchor (x,y).
- * Increments game->population for residential zones.
- * Spawns a human if first pop in zone.
- */
-static void zone_grow_one(GameState *game, int x, int y, int pop_count) {
-    int r, c;
-    int target;
-    unsigned char ztype = game->map[y][x].type;
-
-    if (pop_count >= 9) return;
-    target = (int)rand_range(0, 8 - pop_count);
-
-    for (r = 0; r < 3; r++) {
-        for (c = 0; c < 3; c++) {
-            if (y + r < MAP_HEIGHT && x + c < MAP_WIDTH &&
-                !game->map[y+r][x+c].population) {
-                if (target == 0) {
-                    game->map[y+r][x+c].population = 1;
-                    if (ztype == TILE_RESIDENTIAL) {
-                        game->population += (pop_count == 8) ? 112 : 111;
-                        if (pop_count == 0 && game->num_humans < MAX_HUMANS)
-                            spawn_human(game, (unsigned short)(x + 1),
-                                        (unsigned short)(y + 1));
-                    }
-                    return;
-                }
-                target--;
-            }
-        }
-    }
-}
-
-/*
- * Fully depopulate a zone: clear all sub-tiles, adjust population,
- * and remove associated humans.
- */
-static void zone_depop_all(GameState *game, int x, int y) {
-    int r, c, pop_count = 0;
-    unsigned int i;
-    unsigned char ztype = game->map[y][x].type;
-
-    if (y + 2 < MAP_HEIGHT && x + 2 < MAP_WIDTH) {
-        for (r = 0; r < 3; r++)
-            for (c = 0; c < 3; c++)
-                if (game->map[y+r][x+c].population)
-                    pop_count++;
-    }
-    for (r = 0; r < 3; r++)
-        for (c = 0; c < 3; c++)
-            if (y + r < MAP_HEIGHT && x + c < MAP_WIDTH)
-                game->map[y+r][x+c].population = 0;
-
-    if (ztype == TILE_RESIDENTIAL) {
-        unsigned int zone_pop = (unsigned int)pop_count * 111;
-        if (pop_count == 9) zone_pop = 1000;
-        if (game->population >= zone_pop)
-            game->population -= zone_pop;
-        else
-            game->population = 0;
-    }
-
-    /* Remove humans whose home is within this 3x3 block */
-    i = 0;
+/* Remove the citizens who live in the 3x3 zone at (x,y) */
+static void remove_residents(GameState *game, int x, int y) {
+    unsigned int i = 0;
     while (i < game->num_humans) {
-        if (game->humans[i].home_x >= (unsigned short)x &&
-            game->humans[i].home_x < (unsigned short)(x + 3) &&
-            game->humans[i].home_y >= (unsigned short)y &&
-            game->humans[i].home_y < (unsigned short)(y + 3)) {
+        Human *h = &game->humans[i];
+        if (h->home_x >= x && h->home_x < x + 3 &&
+            h->home_y >= y && h->home_y < y + 3) {
             game->num_humans--;
-            if (i < game->num_humans)
-                game->humans[i] = game->humans[game->num_humans];
+            *h = game->humans[game->num_humans];
         } else {
             i++;
         }
     }
 }
 
+/* Fill (from=0) or empty (from=1) one random cell of a zone */
+static void flip_zone_cell(GameState *game, int x, int y, int from, int choices) {
+    int cell, pick = (int)rand_range(0, choices - 1);
+    for (cell = 0; cell < 9; cell++) {
+        Tile *t = &game->map[y + cell / 3][x + cell % 3];
+        if ((t->population != 0) != from) continue;
+        if (pick-- == 0) {
+            t->population = (unsigned char)!from;
+            game->view_dirty = 1;
+            return;
+        }
+    }
+}
+
 void update_buildings(GameState* game) {
-    int x, y;
-    int tax_idx;
+    Valves v;
+    ZoneEval ev;
+    int i;
 
-    /* --- Count zone populations --- */
-    game->r_pop = 0;
-    game->c_pop = 0;
-    game->i_pop = 0;
+    update_services(game);
 
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            if (game->map[y][x].type == TILE_GRASS) continue;
-            if (game->map[y][x].development == 0 &&
-                (game->map[y][x].type == TILE_RESIDENTIAL ||
-                 game->map[y][x].type == TILE_COMMERCIAL ||
-                 game->map[y][x].type == TILE_INDUSTRIAL)) {
-                int r, c;
-                unsigned int cnt = 0;
-                if (y + 2 < MAP_HEIGHT && x + 2 < MAP_WIDTH) {
-                    for (r = 0; r < 3; r++)
-                        for (c = 0; c < 3; c++)
-                            if (game->map[y+r][x+c].population)
-                                cnt++;
-                }
-                if (game->map[y][x].type == TILE_RESIDENTIAL)
-                    game->r_pop += cnt;
-                else if (game->map[y][x].type == TILE_COMMERCIAL)
-                    game->c_pop += cnt;
-                else if (game->map[y][x].type == TILE_INDUSTRIAL)
-                    game->i_pop += cnt;
-            }
+    /* Move demand a quarter of the way to its target each hour */
+    compute_valves(game, &v);
+    for (i = 0; i < 3; i++)
+        game->rci_demand[i] += (v.target[i] - game->rci_demand[i]) / 4;
+
+    /* Give a new city a push until each sector exists */
+    if (game->r_pop < 9 && game->c_pop + game->i_pop == 0 && game->rci_demand[0] < 300)
+        game->rci_demand[0] = 300;
+    if (game->r_pop > 0 && game->c_pop == 0 && game->rci_demand[1] < 200)
+        game->rci_demand[1] = 200;
+    if (game->r_pop > 0 && game->i_pop == 0 && game->rci_demand[2] < 200)
+        game->rci_demand[2] = 200;
+
+    /* Each zone is looked at every fourth hour on average */
+    for (i = 0; i < num_zones; i++) {
+        int x, y;
+        if (rand_range(0, 3) != 0) continue;
+        x = block_list[i] % MAP_WIDTH;
+        y = block_list[i] / MAP_WIDTH;
+        evaluate_zone(game, x, y, &ev);
+
+        if (ev.grow_chance && rand_range(0, 99) < (unsigned)ev.grow_chance) {
+            flip_zone_cell(game, x, y, 0, 9 - ev.pop_count);
+            zone_pop[i]++;
+            if (ev.pop_count == 0 && game->map[y][x].type == TILE_RESIDENTIAL)
+                spawn_human(game, (unsigned short)(x + 1), (unsigned short)(y + 1));
+        } else if (ev.decay_chance && rand_range(0, 99) < (unsigned)ev.decay_chance) {
+            flip_zone_cell(game, x, y, 1, ev.pop_count);
+            zone_pop[i]--;
+            if (zone_pop[i] == 0)
+                remove_residents(game, x, y);
         }
     }
-
-    /* --- Micropolis-style valve computation ---
-     *
-     * employment = (c_pop + i_pop) / r_pop — how many jobs per resident
-     * migration  = r_pop * (employment - 1) — positive if jobs > residents
-     * births     = r_pop * 0.02
-     * projectedRes = r_pop + migration + births
-     *
-     * laborBase  = r_pop / (c_pop + i_pop) — labour supply, clamped 0-1.3
-     * internalMarket = (r_pop + c_pop + i_pop) / 3.7
-     * projectedCom = internalMarket * laborBase
-     * projectedInd = i_pop * laborBase * difficultyMod
-     *
-     * ratio = projected / actual, clamped to 2.0
-     * valveChange = (ratio - 1) * 600 + taxTable[taxEffect + gameLevel]
-     * valve += valveChange, clamped to [-2000, +2000] (res) or [-1500, +1500]
-     */
-    {
-        static const int diff_ind_x10[] = { 12, 11, 10 }; /* Easy=1.2, Med=1.1, Hard=1.0 */
-        long norm_r = (long)game->r_pop;
-        long c = (long)game->c_pop;
-        long ind = (long)game->i_pop;
-        long total_jobs = c + ind;
-        long employment_x100;  /* employment × 100 (fixed-point) */
-        long migration_x100;
-        long births_x100;
-        long proj_r_x100;
-        long labor_x100;  /* laborBase × 100 */
-        long proj_c_x100;
-        long proj_i_x100;
-        long res_ratio_x100, com_ratio_x100, ind_ratio_x100;
-        int tax_bonus;
-
-        /* Employment ratio × 100 */
-        if (norm_r > 0)
-            employment_x100 = total_jobs * 100 / norm_r;
-        else
-            employment_x100 = 100;
-
-        /* Migration and births */
-        migration_x100 = norm_r * (employment_x100 - 100) / 100;
-        births_x100 = norm_r * 2;  /* 0.02 × 100 = 2 */
-        proj_r_x100 = norm_r * 100 + migration_x100 * 100 + births_x100;
-
-        /* Labor base × 100 */
-        if (total_jobs > 0)
-            labor_x100 = norm_r * 100 / total_jobs;
-        else
-            labor_x100 = 100;
-        if (labor_x100 > 130) labor_x100 = 130;
-        if (labor_x100 < 0) labor_x100 = 0;
-
-        /* Commercial demand driven by residential population.
-         * Residents need shops: target ~1 commercial per 3 residential.
-         * proj_c = r_pop / 3, scaled by labor availability. */
-        proj_c_x100 = norm_r * 100 / 3;
-        if (labor_x100 < 100)
-            proj_c_x100 = proj_c_x100 * labor_x100 / 100;
-
-        /* Projected industrial × 100 */
-        proj_i_x100 = ind * labor_x100 * diff_ind_x10[game->difficulty < 3 ? game->difficulty : 1] / 1000;
-        if (proj_i_x100 < 500) proj_i_x100 = 500;  /* floor of 5.0 */
-
-        /* Ratios × 100, clamped to 200 */
-        if (norm_r > 0)
-            res_ratio_x100 = proj_r_x100 / norm_r;
-        else
-            res_ratio_x100 = 130;
-        if (res_ratio_x100 > 200) res_ratio_x100 = 200;
-
-        if (c > 0)
-            com_ratio_x100 = proj_c_x100 / c;
-        else
-            com_ratio_x100 = proj_c_x100;  /* bootstrap */
-        if (com_ratio_x100 > 200) com_ratio_x100 = 200;
-
-        if (ind > 0)
-            ind_ratio_x100 = proj_i_x100 / ind;
-        else
-            ind_ratio_x100 = proj_i_x100;
-        if (ind_ratio_x100 > 200) ind_ratio_x100 = 200;
-
-        /* Tax effect: index = taxRate + difficulty */
-        tax_idx = (int)game->city_tax + (int)game->difficulty;
-        if (tax_idx > 20) tax_idx = 20;
-        if (tax_idx < 0) tax_idx = 0;
-        tax_bonus = tax_table[tax_idx];
-
-        /* Valve: blend toward target rather than accumulating deltas.
-         * target = (ratio - 1.0) × 600 + tax_bonus, then move valve
-         * 25% of the way toward target each evaluation (smooth, no oscillation). */
-        {
-            int res_target = (int)((res_ratio_x100 - 100) * 6) + tax_bonus;
-            int com_target = (int)((com_ratio_x100 - 100) * 6) + tax_bonus;
-            int ind_target = (int)((ind_ratio_x100 - 100) * 6) + tax_bonus;
-
-            /* Clamp targets */
-            if (res_target > 2000) res_target = 2000;
-            if (res_target < -2000) res_target = -2000;
-            if (com_target > 1500) com_target = 1500;
-            if (com_target < -1500) com_target = -1500;
-            if (ind_target > 1500) ind_target = 1500;
-            if (ind_target < -1500) ind_target = -1500;
-
-            game->rci_demand[0] += (res_target - game->rci_demand[0]) / 4;
-            game->rci_demand[1] += (com_target - game->rci_demand[1]) / 4;
-            game->rci_demand[2] += (ind_target - game->rci_demand[2]) / 4;
-        }
-
-        /* Bootstrap: if very few zones, give residential a push */
-        if (game->r_pop < 9 && game->c_pop == 0 && game->i_pop == 0) {
-            if (game->rci_demand[0] < 300)
-                game->rci_demand[0] = 300;
-        }
-        /* Bootstrap commercial/industrial once residential exists */
-        if (game->r_pop > 0 && game->c_pop == 0 && game->rci_demand[1] < 200)
-            game->rci_demand[1] = 200;
-        if (game->r_pop > 0 && game->i_pop == 0 && game->rci_demand[2] < 200)
-            game->rci_demand[2] = 200;
-    }
-
-    /* --- Per-zone growth and decay ---
-     *
-     * Inspired by Micropolis: each zone anchor is processed with a 1-in-8
-     * random chance each tick.  A zone score (zscore) combines the global
-     * valve with a local evaluation:
-     *   Residential: penalty for pollution (landValue - pollution, ×32, cap 6000, -3000)
-     *   Commercial:  bonus for low pollution
-     *   Industrial:  always 0 (industry doesn't care about land value)
-     *
-     * No power → zscore = -500
-     * No road access → additional -3000 penalty (traffic failure)
-     *
-     * Growth:  zscore > -350 AND random check proportional to zscore
-     * Decay:   zscore < 350 AND random check proportional to -zscore
-     */
-    for (y = 0; y < MAP_HEIGHT; y++) {
-        for (x = 0; x < MAP_WIDTH; x++) {
-            unsigned char ztype = game->map[y][x].type;
-            int zscore, local_eval, pop_count, has_road;
-            int r, c, valve_idx;
-
-            if (ztype == TILE_GRASS) continue;
-            if (ztype != TILE_RESIDENTIAL && ztype != TILE_COMMERCIAL &&
-                ztype != TILE_INDUSTRIAL) continue;
-            if (game->map[y][x].development != 0) continue;
-            if (y + 2 >= MAP_HEIGHT || x + 2 >= MAP_WIDTH) continue;
-
-            /* Process 1 in 4 ticks (Micropolis uses 1-in-8 but runs faster) */
-            if (rand_range(0, 3) != 0) continue;
-
-            /* Count populated sub-tiles */
-            pop_count = 0;
-            for (r = 0; r < 3; r++)
-                for (c = 0; c < 3; c++)
-                    if (game->map[y+r][x+c].population)
-                        pop_count++;
-
-            /* Which valve? */
-            if (ztype == TILE_RESIDENTIAL) valve_idx = 0;
-            else if (ztype == TILE_COMMERCIAL) valve_idx = 1;
-            else valve_idx = 2;
-
-            /* Local evaluation */
-            has_road = zone_has_road_access(game, x, y);
-
-            if (ztype == TILE_RESIDENTIAL) {
-                /* Land value: base 150, +30 per density level, minus pollution.
-                 * Scaled ×32 and capped at 6000, then centred around 0.
-                 * At density 0 with no pollution: (150)*32=4800 → local_eval=1800
-                 * Density 0 zones tolerate moderate pollution (~56) before
-                 * local_eval goes negative, preventing early-game stalls. */
-                int lv = 150 + (int)game->map[y][x].density * 30;
-                int pv = lv - (int)game->map[y][x].pollution;
-                if (pv < 0) pv = 0;
-                pv = pv * 32;
-                if (pv > 6000) pv = 6000;
-                local_eval = pv - 3000;
-                if (!has_road) local_eval = -3000;
-            } else if (ztype == TILE_COMMERCIAL) {
-                /* Commercial benefits from low pollution */
-                local_eval = 1500 - (int)game->map[y][x].pollution * 12;
-                if (!has_road) local_eval = -3000;
-            } else {
-                /* Industrial: no land-value sensitivity */
-                local_eval = 0;
-                if (!has_road) local_eval = -1000;
-            }
-
-            zscore = game->rci_demand[valve_idx] + local_eval;
-
-            /* No power → strong negative */
-            if (!game->map[y][x].power)
-                zscore = -500;
-
-            /* Pollution blocks residential growth entirely if very high */
-            if (ztype == TILE_RESIDENTIAL &&
-                game->map[y][x].pollution > 128 && zscore > 0)
-                zscore = 0;
-
-            /* --- Growth or decay (mutually exclusive) --- */
-            if (pop_count < 9 && zscore > -500) {
-                /* Growth: scales with zscore, but always has a minimum
-                 * chance (2%) so the economy never fully stalls.
-                 * Only blocked by severe conditions (no power/road). */
-                int grow_chance;
-                if (zscore >= 0)
-                    grow_chance = 5 + zscore / 150;
-                else
-                    grow_chance = 2;
-                if (grow_chance > 60) grow_chance = 60;
-                if (rand_range(0, 99) < (unsigned)grow_chance)
-                    zone_grow_one(game, x, y, pop_count);
-            } else if (zscore < -100 && pop_count > 0) {
-                /* Significantly negative: decay */
-                int decay_chance = 1 + (-zscore - 100) / 300;
-                if (decay_chance > 30) decay_chance = 30;
-                if (rand_range(0, 99) < (unsigned)decay_chance)
-                    zone_depop_one(game, x, y);
-            }
-
-            /* Full depopulation only for severely negative (no power, no road) */
-            if (zscore <= -500 && pop_count > 0 && rand_range(0, 30) == 0)
-                zone_depop_all(game, x, y);
-        }
-    }
+    total_zones(game);
 }
 
-/*
- * Return the year number for a given game_day (day 0 = 1 Jan 1900).
- */
-static unsigned int year_from_day(unsigned int game_day) {
-    unsigned int year = 1900;
-    unsigned int days_left = game_day;
-    int leap, yd;
-    while (1) {
-        leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-        yd = 365 + leap;
-        if (days_left < (unsigned int)yd) break;
-        days_left -= yd;
-        year++;
-    }
-    return year;
-}
+/* ---- Calendar and money ---- */
 
-/*
- * Return a combined year*12+month index for a given game_day.
- * Lets us detect month boundaries cheaply.
- */
-static unsigned int month_index_from_day(unsigned int game_day) {
+/* Year and month (0-11) of a game day; day 0 = 1 Jan 1900 */
+static void split_date(unsigned int game_day, unsigned int *year,
+                       int *month, int *day) {
     static const int mon_days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
-    unsigned int year = 1900;
-    unsigned int days_left = game_day;
-    int leap, yd, m, md;
-    while (1) {
-        leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-        yd = 365 + leap;
-        if (days_left < (unsigned int)yd) break;
-        days_left -= yd;
-        year++;
+    unsigned int y = 1900;
+    int leap, m, days;
+    for (;;) {
+        leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+        if (game_day < (unsigned)(365 + leap)) break;
+        game_day -= 365 + leap;
+        y++;
     }
-    leap = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-    for (m = 0; m < 12; m++) {
-        md = mon_days[m] + (m == 1 && leap ? 1 : 0);
-        if (days_left < (unsigned int)md) break;
-        days_left -= md;
+    for (m = 0; m < 11; m++) {
+        days = mon_days[m] + (m == 1 && leap);
+        if (game_day < (unsigned)days) break;
+        game_day -= days;
     }
-    if (m >= 12) m = 11;
-    return year * 12 + m;
+    *year = y;
+    *month = m;
+    *day = (int)game_day + 1;
+}
+
+long accounts_net(const long *accounts) {
+    long net = accounts[ACC_TAX];
+    int i;
+    for (i = ACC_TAX + 1; i < NUM_ACCOUNTS; i++)
+        net -= accounts[i];
+    return net;
 }
 
 /*
- * Count service buildings of a given type on the map.
+ * Daily tax: (population * land value / 120) * tax rate, scaled by
+ * difficulty.  Land value runs from 5 to 15 with average density.
  */
-static unsigned int count_buildings_of_type(GameState *game, unsigned char btype) {
-    int sy, sx;
-    unsigned int count = 0;
-    for (sy = 0; sy < MAP_HEIGHT; sy++) {
-        for (sx = 0; sx < MAP_WIDTH; sx++) {
-            if (game->map[sy][sx].type == btype &&
-                game->map[sy][sx].development == 0)
-                count++;
-        }
+static void collect_taxes(GameState *game) {
+    static const int level_x10[] = { 14, 12, 8 };
+    unsigned long cells = game->r_pop + game->c_pop + game->i_pop;
+    unsigned long land_value = 5;
+    long tax;
+
+    if (cells) land_value += density_total * 5 / cells;
+    tax_carry += (long)(game->population * land_value / 120) * game->city_tax *
+                 level_x10[game->difficulty < 3 ? game->difficulty : 1];
+    tax = tax_carry / 1000;
+    tax_carry -= tax * 1000;
+    game->funds += tax;
+    game->this_year[ACC_TAX] += tax;
+}
+
+/* Running costs, billed on the first of each month */
+static void pay_upkeep(GameState *game) {
+    long cost[NUM_ACCOUNTS];
+    int i;
+    cost[ACC_POLICE]    = (long)num_police * game->fund_police;
+    cost[ACC_FIRE]      = (long)num_fire * game->fund_fire;
+    cost[ACC_HEALTH]    = (long)num_hospitals * 150 * game->fund_health / 100;
+    cost[ACC_EDUCATION] = (long)num_schools * 120 * game->fund_education / 100;
+    cost[ACC_ROADS]     = (long)num_roads;
+    for (i = ACC_TAX + 1; i < NUM_ACCOUNTS; i++) {
+        game->funds -= cost[i];
+        game->this_year[i] += cost[i];
     }
-    return count;
+}
+
+static void start_new_day(GameState *game) {
+    unsigned int year;
+    int month, day;
+
+    game->game_day++;
+    collect_taxes(game);
+
+    split_date(game->game_day, &year, &month, &day);
+    if (day != 1) return;
+
+    pay_upkeep(game);
+    game->last_month_idx = year * 12 + month;
+    game->last_news_filler = (unsigned char)rand_range(0, 7);
+    if (game->show_newspaper)
+        game->pending_newspaper = 1;
+
+    if (month == 0) {
+        memcpy(game->last_year, game->this_year, sizeof(game->last_year));
+        memset(game->this_year, 0, sizeof(game->this_year));
+        game->last_year_day = game->game_day;
+        if (!game->auto_budget)
+            game->pending_budget = 1;
+    }
 }
 
 /*
- * Count road + rail tiles on the map (for maintenance cost).
+ * One simulation tick.  The hourly work is split over different ticks so
+ * that a slow machine does not stall on all of it at once.
  */
-static unsigned int count_roads(GameState *game) {
-    int sy, sx;
-    unsigned int count = 0;
-    for (sy = 0; sy < MAP_HEIGHT; sy++) {
-        for (sx = 0; sx < MAP_WIDTH; sx++) {
-            unsigned char t = game->map[sy][sx].type;
-            if (t == TILE_ROAD || t == TILE_RAIL)
-                count++;
-        }
-    }
-    return count;
-}
-
-/*
- * Process year-end: calculate annual costs, deduct from funds,
- * set pending flags for budget/newspaper popups.
- */
-static void process_year_end(GameState *game) {
-    static const int flevel_x10[] = { 14, 12, 8 };
-    unsigned int total_pop = game->population;
-    unsigned int zone_count;
-    unsigned int lv_avg;
-    int fl;
-    long annual_tax;
-    unsigned int n_police, n_fire, n_hospital, n_school, n_roads;
-
-    /* Compute annual tax revenue (365x daily rate) */
-    zone_count = game->r_pop + game->c_pop + game->i_pop;
-    if (zone_count > 0) {
-        unsigned int density_sum = 0;
-        int sy, sx;
-        unsigned int zt = 0;
-        for (sy = 0; sy < MAP_HEIGHT; sy++) {
-            for (sx = 0; sx < MAP_WIDTH; sx++) {
-                unsigned char t = game->map[sy][sx].type;
-                if ((t == TILE_RESIDENTIAL || t == TILE_COMMERCIAL ||
-                     t == TILE_INDUSTRIAL) &&
-                    game->map[sy][sx].population > 0) {
-                    density_sum += game->map[sy][sx].density;
-                    zt++;
-                }
-            }
-        }
-        if (zt > 0)
-            lv_avg = 5 + (density_sum * 10) / (zt * 2);
-        else
-            lv_avg = 5;
-    } else {
-        lv_avg = 5;
-    }
-    fl = flevel_x10[game->difficulty < 3 ? game->difficulty : 1];
-    annual_tax = ((long)total_pop * lv_avg / 120) * game->city_tax * fl / 10;
-    annual_tax *= 365;
-    if (annual_tax < 0) annual_tax = 0;
-    game->year_revenue = annual_tax;
-
-    /* Count service buildings (only anchor tiles, development==0) */
-    n_police = count_buildings_of_type(game, TILE_POLICE);
-    n_fire = count_buildings_of_type(game, TILE_FIRE);
-    n_hospital = count_buildings_of_type(game, TILE_HOSPITAL);
-    n_school = count_buildings_of_type(game, TILE_SCHOOL);
-    n_roads = count_roads(game);
-
-    /* Annual costs: base cost * count * funding% / 100 */
-    game->year_police_cost = (long)n_police * 100L * game->fund_police / 100;
-    game->year_fire_cost = (long)n_fire * 100L * game->fund_fire / 100;
-    game->year_health_cost = (long)n_hospital * 150L * game->fund_health / 100;
-    game->year_education_cost = (long)n_school * 120L * game->fund_education / 100;
-    game->year_road_cost = (long)n_roads;  /* $1 per road/rail tile per year */
-
-    /* Apply to funds: revenue already collected daily, only deduct service costs */
-    game->funds -= game->year_police_cost;
-    game->funds -= game->year_fire_cost;
-    game->funds -= game->year_health_cost;
-    game->funds -= game->year_education_cost;
-    game->funds -= game->year_road_cost;
-
-    /* Set pending flags */
-    if (!game->auto_budget)
-        game->pending_budget = 1;
-}
-
 void update_game(GameState* game) {
-    static unsigned int tick_counter = 0;
-    
     tick_counter++;
-    
-    /* Update time */
-    if (tick_counter >= TICKS_PER_HOUR) {
+    if (tick_counter == TICKS_PER_HOUR / 3) {
+        update_buildings(game);
+    } else if (tick_counter == TICKS_PER_HOUR * 2 / 3) {
+        if (game->game_time % 6 == 0)
+            update_environment(game);
+    } else if (tick_counter >= TICKS_PER_HOUR) {
         tick_counter = 0;
         game->game_time++;
-        
-        if (game->game_time >= 24) {
+        if (game->game_time >= HOURS_PER_DAY) {
             game->game_time = 0;
-            game->game_day++;
-
-            /* Year-end processing: check if we crossed into a new year */
-            {
-                unsigned int cur_year = year_from_day(game->game_day);
-                unsigned int prev_year = year_from_day(game->game_day - 1);
-                if (cur_year != prev_year && game->game_day > 0) {
-                    process_year_end(game);
-                }
-            }
-
-            /* Month-end: trigger newspaper */
-            {
-                unsigned int cur_mi = month_index_from_day(game->game_day);
-                if (cur_mi != game->last_month_idx) {
-                    game->last_month_idx = cur_mi;
-                    /* Pick a new random filler story for this month */
-                    game->last_news_filler = (unsigned char)rand_range(0, 7);
-                    if (game->show_newspaper)
-                        game->pending_newspaper = 1;
-                }
-            }
+            start_new_day(game);
         }
-
-        /* Update game systems every hour */
-        update_tile_services(game);
+        update_services(game);
         update_humans(game);
-        update_buildings(game);
-        
-        /* Collect taxes every 24 hours (Micropolis-style formula) */
-        if (game->game_time == 0) {
-            /* TaxFund = (TotalPop * LVAvg / 120) * CityTax * FLevel
-             * LVAvg approximated from average zone density (0-2 mapped to 5-15).
-             * FLevel: Easy=1.4, Medium=1.2, Hard=0.8 — use fixed-point x10. */
-            static const int flevel_x10[] = { 14, 12, 8 };
-            unsigned int total_pop = game->population;
-            unsigned int zone_count = game->r_pop + game->c_pop + game->i_pop;
-            unsigned int lv_avg;
-            long tax_fund;
-            int fl;
-
-            if (zone_count > 0) {
-                /* Compute average density across populated zone tiles (0-2),
-                 * then scale to a land value range roughly 5-15 */
-                unsigned int density_sum = 0;
-                int sy, sx;
-                unsigned int zt = 0;
-                for (sy = 0; sy < MAP_HEIGHT; sy++) {
-                    for (sx = 0; sx < MAP_WIDTH; sx++) {
-                        unsigned char t = game->map[sy][sx].type;
-                        if ((t == TILE_RESIDENTIAL || t == TILE_COMMERCIAL ||
-                             t == TILE_INDUSTRIAL) &&
-                            game->map[sy][sx].population > 0) {
-                            density_sum += game->map[sy][sx].density;
-                            zt++;
-                        }
-                    }
-                }
-                /* avg density 0-2 -> lv_avg 5-15 */
-                if (zt > 0)
-                    lv_avg = 5 + (density_sum * 10) / (zt * 2);
-                else
-                    lv_avg = 5;
-            } else {
-                lv_avg = 5;
-            }
-
-            fl = flevel_x10[game->difficulty < 3 ? game->difficulty : 1];
-            /* (pop * lv / 120) * tax * flevel/10 */
-            tax_fund = ((long)total_pop * lv_avg / 120) * game->city_tax * fl / 10;
-            if (tax_fund < 0) tax_fund = 0;
-            game->funds += tax_fund;
-        }
     }
 }
 
-static void clear_tile(GameState *game, unsigned short x, unsigned short y) {
-    game->map[y][x].type = TILE_GRASS;
-    game->map[y][x].population = 0;
-    game->map[y][x].power = 0;
-    game->map[y][x].water = 0;
-    game->map[y][x].development = 0;
-    game->map[y][x].pollution = 0;
-    game->map[y][x].crime = 0;
-    game->map[y][x].density = 0;
+/* ---- Building and bulldozing ---- */
+
+static void clear_tile(GameState *game, int x, int y) {
+    memset(&game->map[y][x], 0, sizeof(Tile));      /* TILE_GRASS is 0 */
 }
 
 void bulldoze_tile(GameState* game, unsigned short x, unsigned short y) {
-    unsigned char type;
-    int cost = 1;  /* base bulldoze cost per tile */
+    Tile *t;
+    int size, r, c, x0, y0;
+    int cost = get_tile_cost(TILE_BULLDOZER);
 
     if (x >= MAP_WIDTH || y >= MAP_HEIGHT)
         return;
-
-    type = game->map[y][x].type;
-    if (type == TILE_GRASS || type == TILE_DIRT)
-        return;  /* nothing to bulldoze */
-    if (type == TILE_RIVER)
-        return;  /* rivers can't be bulldozed (bridges later) */
-
-    /* 6x6 airport: find top-left from development index and clear all 36 tiles */
-    if (type == TILE_AIRPORT) {
-        unsigned char dev = game->map[y][x].development;
-        unsigned short ax = x - (dev % 6);
-        unsigned short ay = y - (dev / 6);
-        int r, c;
-        if (game->funds < cost) return;
-        game->funds -= cost;
-        for (r = 0; r < 6; r++)
-            for (c = 0; c < 6; c++)
-                if (ay + r < MAP_HEIGHT && ax + c < MAP_WIDTH)
-                    clear_tile(game, ax + c, ay + r);
-        return;
-    }
-
-    /* 3x3 zone or building: find anchor and clear all 9 tiles */
-    if (type == TILE_RESIDENTIAL || type == TILE_COMMERCIAL ||
-        type == TILE_INDUSTRIAL || type == TILE_POWER_PLANT ||
-        type == TILE_POLICE || type == TILE_FIRE || type == TILE_HOSPITAL) {
-        unsigned short ax, ay;
-        int r, c;
-        if (!find_zone_anchor(game, x, y, &ax, &ay))
-            return;
-        if (game->funds < cost)
-            return;
-        game->funds -= cost;
-        for (r = 0; r < 3; r++)
-            for (c = 0; c < 3; c++)
-                if (ay + r < MAP_HEIGHT && ax + c < MAP_WIDTH)
-                    clear_tile(game, ax + c, ay + r);
-        return;
-    }
-
-    /* Power line with road/rail underneath: restore the underlying tile */
-    if (type == TILE_POWER_LINE) {
-        unsigned char under = game->map[y][x].development;
-        if (game->funds < cost)
-            return;
-        game->funds -= cost;
-        if (under == TILE_ROAD || under == TILE_RAIL) {
-            game->map[y][x].type = under;
-            game->map[y][x].development = 0;
-            game->map[y][x].power = 0;
-        } else {
-            clear_tile(game, x, y);
-        }
-        return;
-    }
-
-    /* 1x1 tile (road, rail, park, etc.) */
+    t = &game->map[y][x];
+    if (t->type == TILE_GRASS || t->type == TILE_DIRT || t->type == TILE_RIVER)
+        return;     /* nothing to clear; rivers stay */
     if (game->funds < cost)
         return;
+
+    size = block_size(t->type);
+    x0 = x;
+    y0 = y;
+    if (size > 1) {
+        x0 -= t->development % size;
+        y0 -= t->development / size;
+        if (x0 < 0 || y0 < 0 || x0 + size > MAP_WIDTH || y0 + size > MAP_HEIGHT)
+            return;
+    }
     game->funds -= cost;
-    clear_tile(game, x, y);
+
+    if (t->type == TILE_RESIDENTIAL)
+        remove_residents(game, x0, y0);
+
+    if (t->type == TILE_POWER_LINE && t->development) {
+        /* Take the line down, keep the road or rail below it */
+        t->type = t->development;
+        t->development = 0;
+        t->power = 0;
+    } else {
+        for (r = 0; r < size; r++)
+            for (c = 0; c < size; c++)
+                clear_tile(game, x0 + c, y0 + r);
+    }
+    touch_map(game, x0, y0, x0 + size - 1, y0 + size - 1);
+}
+
+static int is_buildable(unsigned char type) {
+    return type == TILE_GRASS || type == TILE_WOODS || type == TILE_DIRT;
 }
 
 void place_tile(GameState* game, unsigned short x, unsigned short y, unsigned char type) {
-    int cost;
+    int cost = get_tile_cost(type);
+    int size = block_size(type);
+    int x0 = (int)x - size / 2;     /* larger buildings centre on the cursor */
+    int y0 = (int)y - size / 2;
+    int r, c;
+    Tile *t;
 
-    if (x >= MAP_WIDTH || y >= MAP_HEIGHT)
+    if (x0 < 0 || y0 < 0 || x0 + size > MAP_WIDTH || y0 + size > MAP_HEIGHT)
         return;
-
-    /* 6x6 airport */
-    if (type == TILE_AIRPORT) {
-        int r, c, half = 3;
-        unsigned short bx, by;
-        if (x < half || y < half || x + half >= MAP_WIDTH || y + half >= MAP_HEIGHT)
-            return;
-        for (r = -half; r < half; r++) {
-            for (c = -half; c < half; c++) {
-                unsigned char ct;
-                by = y + r; bx = x + c;
-                ct = game->map[by][bx].type;
-                if (ct != TILE_GRASS && ct != TILE_WOODS && ct != TILE_DIRT)
-                    return;
-            }
-        }
-        cost = get_tile_cost(type);
-        if (game->funds < cost) return;
-        game->funds -= cost;
-        for (r = 0; r < 6; r++) {
-            for (c = 0; c < 6; c++) {
-                by = y - half + r; bx = x - half + c;
-                game->map[by][bx].type = type;
-                game->map[by][bx].development = (unsigned char)(r * 6 + c);
-            }
-        }
-        return;
-    }
-
-    /* 3x3 zone/building types */
-    if (type == TILE_RESIDENTIAL || type == TILE_COMMERCIAL ||
-        type == TILE_INDUSTRIAL || type == TILE_POWER_PLANT ||
-        type == TILE_POLICE || type == TILE_FIRE || type == TILE_HOSPITAL) {
-        int r, c;
-        unsigned short bx, by;
-
-        /* Block is centered on cursor: top-left = (x-1, y-1) */
-        if (x < 1 || y < 1 || x + 1 >= MAP_WIDTH || y + 1 >= MAP_HEIGHT)
-            return;
-
-        /* Check all 9 cells are empty terrain (grass, woods, dirt) */
-        for (r = -1; r <= 1; r++) {
-            for (c = -1; c <= 1; c++) {
-                unsigned char ct;
-                by = y + r;
-                bx = x + c;
-                ct = game->map[by][bx].type;
-                if (ct != TILE_GRASS && ct != TILE_WOODS && ct != TILE_DIRT)
-                    return;
-            }
-        }
-
-        cost = get_tile_cost(type);
-        if (game->funds < cost)
-            return;
-        game->funds -= cost;
-
-        /* Place all 9 tiles; development = sub-position (row*3 + col) */
-        for (r = 0; r < 3; r++) {
-            for (c = 0; c < 3; c++) {
-                by = y - 1 + r;
-                bx = x - 1 + c;
-                game->map[by][bx].type = type;
-                game->map[by][bx].development = (unsigned char)(r * 3 + c);
-                game->map[by][bx].density = game->current_density;
-            }
-        }
-        return;
-    }
-
-    /* Power line: can overlay grass, straight roads, and rail */
-    if (type == TILE_POWER_LINE) {
-        unsigned char existing = game->map[y][x].type;
-
-        if (existing == TILE_ROAD) {
-            unsigned char mask = neighbor_mask(game, x, y, TILE_ROAD);
-            if (road_table[mask].art == 2)
-                return;  /* reject turns */
-        } else if (existing != TILE_GRASS && existing != TILE_RAIL &&
-                   existing != TILE_WOODS && existing != TILE_DIRT) {
-            return;  /* reject everything else */
-        }
-
-        cost = get_tile_cost(type);
-        if (game->funds < cost)
-            return;
-        game->funds -= cost;
-        game->map[y][x].type = TILE_POWER_LINE;
-        game->map[y][x].development = (existing == TILE_GRASS ||
-            existing == TILE_WOODS || existing == TILE_DIRT) ? 0 : existing;
-        return;
-    }
-
-    /* Road or rail on existing power line: composite (power line stays) */
-    if ((type == TILE_ROAD || type == TILE_RAIL) &&
-        game->map[y][x].type == TILE_POWER_LINE &&
-        game->map[y][x].development == 0) {
-        cost = get_tile_cost(type);
-        if (game->funds < cost)
-            return;
-        game->funds -= cost;
-        game->map[y][x].development = type;
-        return;
-    }
-
-    /* Only build on empty terrain */
-    {
-        unsigned char existing = game->map[y][x].type;
-        if (existing != TILE_GRASS && existing != TILE_WOODS &&
-            existing != TILE_DIRT)
-            return;
-    }
-
-    cost = get_tile_cost(type);
-
     if (game->funds < cost)
         return;
 
-    game->funds -= cost;
-    game->map[y][x].type = type;
-
-    if (type >= TILE_POLICE && type <= TILE_WATER_PUMP) {
-        if (game->num_buildings < MAX_BUILDINGS) {
-            game->buildings[game->num_buildings].type = type;
-            game->buildings[game->num_buildings].x = x;
-            game->buildings[game->num_buildings].y = y;
-            game->buildings[game->num_buildings].width = 1;
-            game->buildings[game->num_buildings].height = 1;
-            game->buildings[game->num_buildings].capacity = 100;
-            game->buildings[game->num_buildings].occupancy = 0;
-            game->buildings[game->num_buildings].condition = 100;
-            game->num_buildings++;
+    t = &game->map[y][x];
+    if (type == TILE_POWER_LINE && (t->type == TILE_ROAD || t->type == TILE_RAIL)) {
+        /* String a line over a straight road or a rail */
+        if (t->type == TILE_ROAD &&
+            road_is_turn(neighbor_mask(game, x, y, TILE_ROAD)))
+            return;
+        t->development = t->type;
+        t->type = TILE_POWER_LINE;
+    } else if ((type == TILE_ROAD || type == TILE_RAIL) &&
+               t->type == TILE_POWER_LINE && t->development == 0) {
+        /* Run a road or rail under an existing line */
+        t->development = type;
+    } else {
+        for (r = 0; r < size; r++)
+            for (c = 0; c < size; c++)
+                if (!is_buildable(game->map[y0 + r][x0 + c].type))
+                    return;
+        for (r = 0; r < size; r++) {
+            for (c = 0; c < size; c++) {
+                clear_tile(game, x0 + c, y0 + r);
+                t = &game->map[y0 + r][x0 + c];
+                t->type = type;
+                t->development = (unsigned char)(r * size + c);
+                if (IS_ZONE(type)) t->density = game->current_density;
+            }
         }
     }
+    game->funds -= cost;
+    touch_map(game, x0, y0, x0 + size - 1, y0 + size - 1);
 }
 
 /* ---- Save / Load ---- */
 
 #define SAVE_MAGIC 0x4353  /* "CS" */
-#define SAVE_VERSION 3
+#define SAVE_VERSION 4     /* 4: yearly accounts, run-length coded map */
+#define NAME_LEN 26
+#define MAX_RUN 0xFFFFU
+
+/* Read or write one block; returns 1 on success */
+static int transfer(FILE *f, void *data, unsigned int size, int writing) {
+    if (size == 0) return 1;
+    return (writing ? fwrite(data, size, 1, f) : fread(data, size, 1, f)) == 1;
+}
+
+/* All plain fields, in file order.  Shared by save and load. */
+static int transfer_fields(GameState *g, FILE *f, int writing, int version) {
+    int ok = 1;
+#define FIELD(x) ok = ok && transfer(f, &(x), sizeof(x), writing)
+    FIELD(g->population);
+    FIELD(g->num_buildings);
+    FIELD(g->num_humans);
+    FIELD(g->funds);
+    FIELD(g->game_time);
+    FIELD(g->game_day);
+    FIELD(g->cursor_x);
+    FIELD(g->cursor_y);
+    FIELD(g->scroll_x);
+    FIELD(g->scroll_y);
+    FIELD(g->current_tool);
+    FIELD(g->current_density);
+    FIELD(g->difficulty);
+    FIELD(g->city_tax);
+    FIELD(g->fund_police);
+    FIELD(g->fund_fire);
+    FIELD(g->fund_health);
+    FIELD(g->fund_education);
+    FIELD(g->auto_budget);
+    FIELD(g->show_newspaper);
+    FIELD(g->last_year_day);
+    FIELD(g->play_ticks);
+    FIELD(g->rci_demand);
+    FIELD(g->r_pop);
+    FIELD(g->c_pop);
+    FIELD(g->i_pop);
+    if (version >= 4) {
+        FIELD(g->this_year);
+        FIELD(g->last_year);
+        FIELD(g->game_speed);
+    }
+#undef FIELD
+    return ok;
+}
+
+/* The map as (run length, tile) pairs.  Power, water, pollution and crime
+ * are recalculated on load, so they are stored as zero. */
+static int save_map(GameState *game, FILE *f) {
+    unsigned long i = 0, total = (unsigned long)MAP_WIDTH * MAP_HEIGHT;
+    while (i < total) {
+        const Tile *t = TILE_AT(game, i);
+        const Tile *first = t;
+        unsigned short run = 0;
+        Tile out;
+        while (i < total && run < MAX_RUN && t->type == first->type &&
+               t->population == first->population &&
+               t->development == first->development &&
+               t->density == first->density) {
+            run++;
+            i++;
+            t++;
+        }
+        out = *first;
+        out.power = out.water = out.pollution = out.crime = 0;
+        if (!transfer(f, &run, sizeof(run), 1) || !transfer(f, &out, sizeof(out), 1))
+            return 0;
+    }
+    return 1;
+}
+
+static int load_map(GameState *game, FILE *f) {
+    unsigned long i = 0, total = (unsigned long)MAP_WIDTH * MAP_HEIGHT;
+    while (i < total) {
+        unsigned short run;
+        Tile in;
+        if (!transfer(f, &run, sizeof(run), 0) || !transfer(f, &in, sizeof(in), 0) ||
+            run == 0 || run > total - i)
+            return 0;
+        while (run--)
+            *TILE_AT(game, i++) = in;
+    }
+    return 1;
+}
 
 int save_game(GameState* game, const char* filename, const char* slot_name) {
     FILE *f = fopen(filename, "wb");
     unsigned short magic = SAVE_MAGIC;
     unsigned short ver = SAVE_VERSION;
-    char name_buf[26];
-    int i;
+    char name[NAME_LEN];
+    int ok;
+
     if (!f) return 0;
-    /* Write header */
-    fwrite(&magic, sizeof(magic), 1, f);
-    fwrite(&ver, sizeof(ver), 1, f);
-    /* Write slot name (25 chars + null, zero-padded) */
-    for (i = 0; i < 26; i++) name_buf[i] = 0;
-    if (slot_name) {
-        for (i = 0; i < 25 && slot_name[i]; i++)
-            name_buf[i] = slot_name[i];
-    }
-    fwrite(name_buf, 26, 1, f);
-    fwrite(&game->population, sizeof(game->population), 1, f);
-    fwrite(&game->num_buildings, sizeof(game->num_buildings), 1, f);
-    fwrite(&game->num_humans, sizeof(game->num_humans), 1, f);
-    fwrite(&game->funds, sizeof(game->funds), 1, f);
-    fwrite(&game->game_time, sizeof(game->game_time), 1, f);
-    fwrite(&game->game_day, sizeof(game->game_day), 1, f);
-    fwrite(&game->cursor_x, sizeof(game->cursor_x), 1, f);
-    fwrite(&game->cursor_y, sizeof(game->cursor_y), 1, f);
-    fwrite(&game->scroll_x, sizeof(game->scroll_x), 1, f);
-    fwrite(&game->scroll_y, sizeof(game->scroll_y), 1, f);
-    fwrite(&game->current_tool, sizeof(game->current_tool), 1, f);
-    fwrite(&game->current_density, sizeof(game->current_density), 1, f);
-    fwrite(&game->difficulty, sizeof(game->difficulty), 1, f);
-    fwrite(&game->city_tax, sizeof(game->city_tax), 1, f);
-    fwrite(&game->fund_police, sizeof(game->fund_police), 1, f);
-    fwrite(&game->fund_fire, sizeof(game->fund_fire), 1, f);
-    fwrite(&game->fund_health, sizeof(game->fund_health), 1, f);
-    fwrite(&game->fund_education, sizeof(game->fund_education), 1, f);
-    fwrite(&game->auto_budget, sizeof(game->auto_budget), 1, f);
-    fwrite(&game->show_newspaper, sizeof(game->show_newspaper), 1, f);
-    fwrite(&game->last_year_day, sizeof(game->last_year_day), 1, f);
-    fwrite(&game->play_ticks, sizeof(game->play_ticks), 1, f);
-    fwrite(&game->rci_demand, sizeof(game->rci_demand), 1, f);
-    fwrite(&game->r_pop, sizeof(game->r_pop), 1, f);
-    fwrite(&game->c_pop, sizeof(game->c_pop), 1, f);
-    fwrite(&game->i_pop, sizeof(game->i_pop), 1, f);
-    fwrite(game->map, sizeof(game->map), 1, f);
-    fwrite(game->humans, sizeof(Human) * game->num_humans, 1, f);
-    fwrite(game->buildings, sizeof(Building) * game->num_buildings, 1, f);
-    fclose(f);
-    return 1;
+    memset(name, 0, sizeof(name));
+    if (slot_name) strncpy(name, slot_name, NAME_LEN - 1);
+    game->num_buildings = 0;        /* no longer used, kept for the format */
+
+    ok = transfer(f, &magic, sizeof(magic), 1) &&
+         transfer(f, &ver, sizeof(ver), 1) &&
+         transfer(f, name, NAME_LEN, 1) &&
+         transfer_fields(game, f, 1, SAVE_VERSION) &&
+         save_map(game, f) &&
+         transfer(f, game->humans, sizeof(Human) * game->num_humans, 1);
+    if (fclose(f) != 0) ok = 0;
+    return ok;
 }
 
+/* Returns 1 on success, 0 if the file is not a save (game untouched) and
+ * -1 if it is damaged (game reset to an empty city). */
 int load_game(GameState* game, const char* filename) {
     FILE *f = fopen(filename, "rb");
     unsigned short magic, ver;
+    char name[NAME_LEN];
+    int ok, month, day;
+    unsigned int year;
+
     if (!f) return 0;
-    fread(&magic, sizeof(magic), 1, f);
-    fread(&ver, sizeof(ver), 1, f);
-    if (magic != SAVE_MAGIC || (ver != 2 && ver != SAVE_VERSION)) {
+    if (!transfer(f, &magic, sizeof(magic), 0) || !transfer(f, &ver, sizeof(ver), 0) ||
+        magic != SAVE_MAGIC || ver < 2 || ver > SAVE_VERSION ||
+        (ver >= 3 && !transfer(f, name, NAME_LEN, 0))) {
         fclose(f);
         return 0;
     }
-    /* v3 has a 26-byte slot name after header; skip it */
-    if (ver >= 3) {
-        char skip_name[26];
-        fread(skip_name, 26, 1, f);
-    }
-    fread(&game->population, sizeof(game->population), 1, f);
-    fread(&game->num_buildings, sizeof(game->num_buildings), 1, f);
-    fread(&game->num_humans, sizeof(game->num_humans), 1, f);
-    fread(&game->funds, sizeof(game->funds), 1, f);
-    fread(&game->game_time, sizeof(game->game_time), 1, f);
-    fread(&game->game_day, sizeof(game->game_day), 1, f);
-    fread(&game->cursor_x, sizeof(game->cursor_x), 1, f);
-    fread(&game->cursor_y, sizeof(game->cursor_y), 1, f);
-    fread(&game->scroll_x, sizeof(game->scroll_x), 1, f);
-    fread(&game->scroll_y, sizeof(game->scroll_y), 1, f);
-    fread(&game->current_tool, sizeof(game->current_tool), 1, f);
-    fread(&game->current_density, sizeof(game->current_density), 1, f);
-    fread(&game->difficulty, sizeof(game->difficulty), 1, f);
-    fread(&game->city_tax, sizeof(game->city_tax), 1, f);
-    fread(&game->fund_police, sizeof(game->fund_police), 1, f);
-    fread(&game->fund_fire, sizeof(game->fund_fire), 1, f);
-    fread(&game->fund_health, sizeof(game->fund_health), 1, f);
-    fread(&game->fund_education, sizeof(game->fund_education), 1, f);
-    fread(&game->auto_budget, sizeof(game->auto_budget), 1, f);
-    fread(&game->show_newspaper, sizeof(game->show_newspaper), 1, f);
-    fread(&game->last_year_day, sizeof(game->last_year_day), 1, f);
-    fread(&game->play_ticks, sizeof(game->play_ticks), 1, f);
-    fread(&game->rci_demand, sizeof(game->rci_demand), 1, f);
-    fread(&game->r_pop, sizeof(game->r_pop), 1, f);
-    fread(&game->c_pop, sizeof(game->c_pop), 1, f);
-    fread(&game->i_pop, sizeof(game->i_pop), 1, f);
-    fread(game->map, sizeof(game->map), 1, f);
-    fread(game->humans, sizeof(Human) * game->num_humans, 1, f);
-    fread(game->buildings, sizeof(Building) * game->num_buildings, 1, f);
+
+    init_game(game);
+    ok = transfer_fields(game, f, 0, ver) &&
+         game->num_humans <= MAX_HUMANS && game->num_buildings <= MAX_BUILDINGS &&
+         game->cursor_x < MAP_WIDTH && game->cursor_y < MAP_HEIGHT &&
+         game->current_tool <= TILE_AIRPORT && game->current_density < 3 &&
+         game->difficulty < 3 && game->city_tax <= 20 && game->game_speed <= 4 &&
+         (ver >= 4 ? load_map(game, f)
+                   : transfer(f, game->map, sizeof(game->map), 0)) &&
+         transfer(f, game->humans, sizeof(Human) * game->num_humans, 0);
     fclose(f);
-    game->game_state = STATE_CITY_VIEW;
-    game->menu_active = 0;
-    game->zoom_level = 0;
-    return 1;
+    if (!ok)
+        init_game(game);
+
+    split_date(game->game_day, &year, &month, &day);
+    game->last_month_idx = year * 12 + month;
+    recentre_scroll(game);
+    map_reloaded(game);
+    return ok ? 1 : -1;
 }
 
 /*
@@ -1725,14 +1410,9 @@ void scan_save_slots(GameState* game) {
 
 /* Recentre scroll around cursor for the current zoom level */
 static void recentre_scroll(GameState* game) {
-    int tile_px, vtx, vty;
+    int vtx, vty;
 
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
-
+    get_view_size(game->zoom_level, &vtx, &vty);
     game->scroll_x = (game->cursor_x > (unsigned)(vtx / 2))
                       ? game->cursor_x - vtx / 2 : 0;
     game->scroll_y = (game->cursor_y > (unsigned)(vty / 2))
@@ -1808,12 +1488,9 @@ static void exec_menu_action(GameState* game, unsigned char action,
             game->game_state = STATE_NEWSPAPER;
             break;
         case 13: { /* Toggle collapsible section */
-            if (tile_type == TILE_RESIDENTIAL)
-                game->menu_expand ^= 1;
-            else if (tile_type == TILE_COMMERCIAL)
-                game->menu_expand ^= 2;
-            else if (tile_type == TILE_INDUSTRIAL)
-                game->menu_expand ^= 4;
+            /* One section at a time, or the menu would not fit the screen */
+            unsigned char bit = (unsigned char)(1 << (tile_type - TILE_RESIDENTIAL));
+            game->menu_expand = (game->menu_expand == bit) ? 0 : bit;
         } break;
         case 14: /* New Game — return to splash */
             game->menu_active = 0;
@@ -1934,6 +1611,12 @@ void handle_menu_input(GameState* game, int key, int extended) {
                         exec_menu_action(game, 0, TILE_HOSPITAL); break;
                     case 'a': case 'A':
                         exec_menu_action(game, 0, TILE_AIRPORT); break;
+                    case 'g': case 'G':
+                        exec_menu_action(game, 0, TILE_POWER_PLANT); break;
+                    case 's': case 'S':
+                        exec_menu_action(game, 0, TILE_SCHOOL); break;
+                    case 'w': case 'W':
+                        exec_menu_action(game, 0, TILE_WATER_PUMP); break;
                 }
                 break;
             case 2: /* Speed menu */
@@ -1968,17 +1651,12 @@ void handle_menu_input(GameState* game, int key, int extended) {
 
 void handle_input(GameState* game) {
     int key;
-    int tile_px, vtx, vty;
+    int vtx, vty;
 
     if (!kbhit())
         return;
 
-    /* Compute zoom-dependent viewport size */
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
+    get_view_size(game->zoom_level, &vtx, &vty);
 
     key = getch();
 
@@ -1993,9 +1671,23 @@ void handle_input(GameState* game) {
         return;
     }
 
+    /* A citizen's details are showing: only a few keys apply */
+    if (game->game_state == STATE_HUMAN_VIEW) {
+        if (key == 0 || key == 0xE0)
+            getch();
+        else if (key == 27 || key == 13 || key == ' ' || key == 'z' || key == 'Z')
+            game->game_state = STATE_CITY_VIEW;
+        else if (key == 17) {
+            set_text_mode();
+            exit(0);
+        }
+        return;
+    }
+
     if (key == 0 || key == 0xE0) {
         /* Extended key */
         key = getch();
+        game->query_popup = 0;
 
         switch (key) {
             case 72: /* Up arrow */
@@ -2096,11 +1788,10 @@ void handle_input(GameState* game) {
             case 'b': case 'B': case 'd': case 'D': case 'p': case 'P':
             case 't': case 'T': case 'g': case 'G': case 'l': case 'L':
             case 'f': case 'F': case 'e': case 'E': case 'o': case 'O':
-            case 'a': case 'A':
+            case 'a': case 'A': case 's': case 'S': case 'w': case 'W':
                 if (game->query_mode || game->query_popup) {
                     game->query_mode = 0;
                     game->query_popup = 0;
-                    game->needs_redraw = 1;
                 }
                 break;
         }
@@ -2108,9 +1799,7 @@ void handle_input(GameState* game) {
         switch (key) {
             case ' ': /* Space - place tile, bulldoze, or query */
                 if (game->query_popup) {
-                    /* Dismiss popup */
                     game->query_popup = 0;
-                    game->needs_redraw = 1;
                 } else if (game->query_mode) {
                     /* Show query popup */
                     game->query_popup = 1;
@@ -2124,14 +1813,12 @@ void handle_input(GameState* game) {
             case 13: /* Enter - also dismisses query popup */
                 if (game->query_popup) {
                     game->query_popup = 0;
-                    game->needs_redraw = 1;
                 }
                 break;
             case '?': /* Toggle query mode */
                 if (game->query_popup) {
                     game->query_popup = 0;
                     game->query_mode = 0;
-                    game->needs_redraw = 1;
                 } else {
                     game->query_mode = !game->query_mode;
                 }
@@ -2203,6 +1890,14 @@ void handle_input(GameState* game) {
             case 'A':
                 game->current_tool = TILE_AIRPORT;
                 break;
+            case 's':
+            case 'S':
+                game->current_tool = TILE_SCHOOL;
+                break;
+            case 'w':
+            case 'W':
+                game->current_tool = TILE_WATER_PUMP;
+                break;
             case 'h':
             case 'H':
                 /* Find nearest human to cursor */
@@ -2224,10 +1919,7 @@ void handle_input(GameState* game) {
                 break;
             case 'z':
             case 'Z':
-                /* Toggle between city and human view */
-                if (game->game_state == STATE_HUMAN_VIEW) {
-                    game->game_state = STATE_CITY_VIEW;
-                } else if (game->num_humans > 0) {
+                if (game->num_humans > 0) {
                     game->selected_human = rand_range(0, game->num_humans - 1);
                     game->game_state = STATE_HUMAN_VIEW;
                 }
@@ -2276,7 +1968,6 @@ void handle_input(GameState* game) {
             case '5': /* Numpad 5 (NumLock on) - place tile or query */
                 if (game->query_popup) {
                     game->query_popup = 0;
-                    game->needs_redraw = 1;
                 } else if (game->query_mode) {
                     game->query_popup = 1;
                 } else if (game->game_state == STATE_CITY_VIEW && game->zoom_level == 0) {
@@ -2323,10 +2014,9 @@ void handle_input(GameState* game) {
                     /* Dismiss query/debug popup */
                     game->query_popup = 0;
                     game->query_mode = 0;
-                    game->needs_redraw = 1;
-                } else if (game->game_state == STATE_HUMAN_VIEW || game->game_state == STATE_MENU) {
-                    game->game_state = STATE_CITY_VIEW;
-                } else if (game->game_state == STATE_CITY_VIEW) {
+                } else if (game->query_mode) {
+                    game->query_mode = 0;
+                } else {
                     /* Open menu */
                     game->menu_active = 1;
                     game->menu_selected = 0;

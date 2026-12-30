@@ -1,48 +1,136 @@
 #include "citysim.h"
 #include "tile_editor/tiles.h"
 
-/* Tile art: pointer to a 16x16 pixel array (one row = 16 unsigned chars) */
-typedef const unsigned char (*TileArt)[16];
+/*
+ * Rendering overview
+ * ------------------
+ * Every distinct 16x16 image the map can show has a "visual id".  An image is
+ * built from the tile editor art once, packed to EGA planes, and parked in the
+ * display memory below the visible page.  Drawing a tile is then a 32-byte
+ * latch copy (write mode 1), which moves all four planes at a time.
+ *
+ * view_key[][] remembers what each viewport cell currently shows, so a
+ * redraw only touches the cells that differ.  Anything drawn over the map
+ * (cursor, menus, popups) must invalidate the cells it covered.
+ *
+ * EGA register defaults, restored by every function here:
+ *   write mode 0, Set/Reset disabled, bit mask 0xFF, all planes enabled.
+ */
+
+#define VRAM ((volatile unsigned char *)0xA0000)
+
+/* Index and data in one 16-bit port write */
+#define GC(idx, val)  outpw(0x3CE, (unsigned short)((idx) | ((unsigned)(val) << 8)))
+#define SEQ(idx, val) outpw(0x3C4, (unsigned short)((idx) | ((unsigned)(val) << 8)))
+
+#define ROW_BYTES 80
 
 /*
- * Mapping from game tile types to editor tile art.
- * NULL entries fall back to the original solid-colour rendering.
- * Update this table as new tiles are created in the tile editor.
- * The index matches the TILE_xxx constants in citysim.h.
+ * Masked writes need a read first, to load the latches with the pixels that
+ * must survive.  These are assembly because Open Watcom removes reads whose
+ * result is unused, and "*p = *p" altogether, even through volatile.
  */
-#define NUM_TILE_TYPES 20
+void latch_fill(volatile unsigned char *p);     /* write; Set/Reset has the data */
+#pragma aux latch_fill = \
+    "mov dl, [eax]" \
+    "mov [eax], dl" \
+    parm [eax] modify exact [dl];
 
-#if defined(TILE_COUNT) && TILE_COUNT > 0
-static TileArt tile_art_map[NUM_TILE_TYPES] = {
-    NULL,                 /*  0: TILE_GRASS        */
-    NULL,                 /*  1: TILE_RESIDENTIAL  */
-    NULL,                 /*  2: TILE_COMMERCIAL   */
-    NULL,                 /*  3: TILE_INDUSTRIAL   */
-    NULL,                 /*  4: TILE_ROAD (context-aware) */
-    NULL,                 /*  5: TILE_POWER_LINE   */
-    NULL,                 /*  6: TILE_WATER        */
-    tile_park1,           /*  7: TILE_PARK         */
-    NULL,                 /*  8: TILE_POLICE       */
-    NULL,                 /*  9: TILE_FIRE         */
-    NULL,                 /* 10: TILE_HOSPITAL     */
-    NULL,                 /* 11: TILE_SCHOOL       */
-    NULL,                 /* 12: TILE_POWER_PLANT  */
-    NULL,                 /* 13: TILE_WATER_PUMP   */
-    tile_rail1,           /* 14: TILE_RAIL         */
-    NULL,                 /* 15: TILE_BULLDOZER    */
-    tile_terrain_woods,   /* 16: TILE_WOODS        */
-    tile_terrain_river,   /* 17: TILE_RIVER        */
-    tile_terrain_dirt,    /* 18: TILE_DIRT          */
-    NULL,                 /* 19: TILE_AIRPORT      */
+void latch_write(volatile unsigned char *p, unsigned char value);
+#pragma aux latch_write = \
+    "mov dh, [eax]" \
+    "mov [eax], dl" \
+    parm [eax] [dl] modify exact [dh];
+
+typedef const unsigned char (*TileArt)[16];
+
+/* ---- Tile images ---- */
+
+/* 1x1 art, indexed by the S_xxx values */
+enum { S_PARK, S_WOODS, S_RIVER, S_DIRT, S_HOUSE, NUM_SINGLES = S_HOUSE + 10 };
+static const TileArt single_art[NUM_SINGLES] = {
+    tile_park1, tile_terrain_woods, tile_terrain_river, tile_terrain_dirt,
+    tile_reslowden1, tile_reslowden2, tile_reslowden3, tile_reslowden4,
+    tile_reslowden5, tile_reslowden6, tile_reslowden7, tile_reslowden8,
+    tile_reslowden9, tile_reslowden10
 };
-#endif
 
-/* Graphics Functions */
+/* 3x3 art, indexed by the B_xxx values */
+enum {
+    B_COAL, B_RES_EMPTY, B_RES_MED, B_RES_HI = B_RES_MED + 3,
+    B_COM_EMPTY = B_RES_HI + 4, B_COM_LOW, B_COM_MED = B_COM_LOW + 5, B_COM_HI,
+    B_IND_EMPTY, B_IND_LOW, B_IND_MED = B_IND_LOW + 2, B_IND_HI,
+    B_POLICE = B_IND_HI + 4, B_FIRE, B_HOSPITAL, NUM_BLOCKS
+};
+static const unsigned char *const block_art[NUM_BLOCKS] = {
+    &tile_powercoal[0][0],
+    &tile_resunpop[0][0],
+    &tile_resmedden2[0][0], &tile_resmedden3[0][0], &tile_resmedden5[0][0],
+    &tile_reshiden1[0][0], &tile_reshiden2[0][0],
+    &tile_reshiden3[0][0], &tile_reshiden4[0][0],
+    &tile_comunpop[0][0],
+    &tile_com_low_den0[0][0], &tile_com_low_den1[0][0], &tile_com_low_den2[0][0],
+    &tile_com_low_den3[0][0], &tile_com_low_den4[0][0],
+    &tile_commed1[0][0],
+    &tile_comcorp1[0][0],
+    &tile_indunpop[0][0],
+    &tile_indagri1[0][0], &tile_indagri2[0][0],
+    &tile_indmed1[0][0],
+    &tile_indheavy1[0][0], &tile_indheavy2[0][0],
+    &tile_indheavy3[0][0], &tile_indheavy4[0][0],
+    &tile_policedepartment[0][0], &tile_firestation[0][0], &tile_hospital[0][0]
+};
+
+/* Visual id ranges */
+#define V_SOLID   0                              /* 16 plain colours */
+#define V_SINGLE  16
+#define V_ROAD    (V_SINGLE + NUM_SINGLES)       /* horiz, vert, 4 turns */
+#define V_RAIL    (V_ROAD + 6)                   /* vert, horiz */
+#define V_PLINE   (V_RAIL + 2)                   /* 2 directions x 9 bases */
+#define V_BLOCK   (V_PLINE + 18)                 /* 9 cells per 3x3 image */
+#define V_AIRPORT (V_BLOCK + NUM_BLOCKS * 9)     /* 36 cells */
+#define NUM_VISUALS (V_AIRPORT + 36)
+
+/* A view key is a visual id plus the overlay tint (see tile_tint) */
+#define TINT_SHIFT 9                             /* NUM_VISUALS must be < 512 */
+#define KEY_INVALID 0xFFFF
+
+#define CACHE_BASE 0x7000                        /* first byte after the page */
+static unsigned int cache_slots = 0;             /* tiles that fit off screen */
+static unsigned int cache_used = 0;
+static unsigned short cache_offset[NUM_VISUALS]; /* 0 = not in display memory */
+
+static unsigned char packed_tiles[NUM_VISUALS][4][32];
+static unsigned char packed_ready[NUM_VISUALS];
+
+static unsigned short view_key[VIEW_TILES_Y][VIEW_TILES_X];
+
+/* ---- Mode setup ---- */
 
 void init_ega(void) {
     union REGS regs;
+
     regs.x.eax = EGA_MODE;
     int386(0x10, &regs, &regs);
+
+    /* Ask the BIOS how much display memory there is (BL: 0=64K .. 3=256K).
+     * 256K leaves room for every tile; smaller cards cache what fits. */
+    regs.x.eax = 0x1200;
+    regs.x.ebx = 0x10;
+    int386(0x10, &regs, &regs);
+    regs.x.ebx &= 0xFF;
+    if (regs.x.ebx == 3)
+        cache_slots = (0x10000 - CACHE_BASE) / 32;
+    else if (regs.x.ebx == 2)
+        cache_slots = (0xC000 - CACHE_BASE) / 32;
+    else if (regs.x.ebx == 1)
+        cache_slots = (0x8000 - CACHE_BASE) / 32;
+    else
+        cache_slots = 0;
+    cache_used = 0;
+    memset(cache_offset, 0, sizeof(cache_offset));
+    invalidate_view();
+    invalidate_ui();
 }
 
 void set_text_mode(void) {
@@ -51,163 +139,79 @@ void set_text_mode(void) {
     int386(0x10, &regs, &regs);
 }
 
-void set_pixel(int x, int y, unsigned char color) {
-    volatile unsigned char *video;
-    unsigned int offset;
-    unsigned char bit_mask;
-    unsigned char old_val;
+/* ---- Primitives ---- */
 
-    if (x < 0 || x >= SCREEN_WIDTH || y < 0 || y >= SCREEN_HEIGHT)
-        return;
-
-    video = (volatile unsigned char *)0xA0000;
-    offset = (y * 80) + (x / 8);
-    bit_mask = 0x80 >> (x % 8);
-    
-    /* Use write mode 0 - write to planes individually */
-    outp(0x3CE, 0x05);  /* Graphics Mode Register */
-    outp(0x3CF, 0x00);  /* Write mode 0, read mode 0 */
-    
-    /* Set bit mask for this pixel */
-    outp(0x3CE, 0x08);  /* Bit Mask Register */
-    outp(0x3CF, bit_mask);
-    
-    /* Enable Set/Reset for all planes */
-    outp(0x3CE, 0x01);  /* Enable Set/Reset Register */
-    outp(0x3CF, 0x0F);  /* Enable all planes */
-    
-    /* Set the color in Set/Reset register */
-    outp(0x3CE, 0x00);  /* Set/Reset Register */
-    outp(0x3CF, color);
-    
-    /* Dummy read to load latches, then write to apply */
-    old_val = video[offset];
-    video[offset] = 0xFF;  /* Value doesn't matter with Set/Reset enabled */
-    
-    /* Reset to defaults */
-    outp(0x3CE, 0x01);  /* Disable Set/Reset */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08);  /* Reset bit mask */
-    outp(0x3CF, 0xFF);
+/* Fill one byte column.  Reading first loads the latches so that pixels
+ * outside the bit mask survive; Set/Reset supplies the colour. */
+static void fill_column(volatile unsigned char *p, int height) {
+    while (height-- > 0) {
+        latch_fill(p);
+        p += ROW_BYTES;
+    }
 }
 
+/* Clipped to the screen on all sides */
 void draw_filled_rect(int x, int y, int width, int height, unsigned char color) {
-    volatile unsigned char *video;
-    int row, col;
-    int start_byte, end_byte;
+    volatile unsigned char *base;
+    int first, last;
     unsigned char left_mask, right_mask;
-    int offset;
 
-    video = (volatile unsigned char *)0xA0000;
-    
-    /* Reset EGA registers to known state first */
-    outp(0x3CE, 0x01);  /* Disable Set/Reset */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08);  /* Reset bit mask */
-    outp(0x3CF, 0xFF);
-    outp(0x3CE, 0x05);  /* Graphics Mode Register */
-    outp(0x3CF, 0x00);  /* Write mode 0 */
-    
-    /* Set up EGA for block write */
-    outp(0x3CE, 0x01);  /* Enable Set/Reset */
-    outp(0x3CF, 0x0F);  /* All planes */
-    
-    outp(0x3CE, 0x00);  /* Set/Reset value */
-    outp(0x3CF, color);
-    
-    for (row = 0; row < height; row++) {
-        if (y + row < 0 || y + row >= SCREEN_HEIGHT)
-            continue;
-            
-        start_byte = x / 8;
-        end_byte = (x + width - 1) / 8;
-        
-        /* Calculate masks for partial bytes */
-        left_mask = 0xFF >> (x % 8);
-        right_mask = 0xFF << (7 - ((x + width - 1) % 8));
-        
-        offset = ((y + row) * 80);
-        
-        if (start_byte == end_byte) {
-            /* Rectangle fits in one byte */
-            outp(0x3CE, 0x08);
-            outp(0x3CF, left_mask & right_mask);
-            video[offset + start_byte] = video[offset + start_byte];
-            video[offset + start_byte] = 0xFF;
-        } else {
-            /* Left edge */
-            outp(0x3CE, 0x08);
-            outp(0x3CF, left_mask);
-            video[offset + start_byte] = video[offset + start_byte];
-            video[offset + start_byte] = 0xFF;
-            
-            /* Middle bytes */
-            outp(0x3CE, 0x08);
-            outp(0x3CF, 0xFF);
-            for (col = start_byte + 1; col < end_byte; col++) {
-                video[offset + col] = video[offset + col];
-                video[offset + col] = 0xFF;
+    if (x < 0) { width += x; x = 0; }
+    if (y < 0) { height += y; y = 0; }
+    if (x + width > SCREEN_WIDTH) width = SCREEN_WIDTH - x;
+    if (y + height > SCREEN_HEIGHT) height = SCREEN_HEIGHT - y;
+    if (width <= 0 || height <= 0) return;
+
+    base = VRAM + y * ROW_BYTES;
+    first = x >> 3;
+    last = (x + width - 1) >> 3;
+    left_mask = (unsigned char)(0xFF >> (x & 7));
+    right_mask = (unsigned char)(0xFF << (7 - ((x + width - 1) & 7)));
+
+    GC(0, color);
+    GC(1, 0x0F);
+
+    if (first == last) {
+        GC(8, left_mask & right_mask);
+        fill_column(base + first, height);
+    } else {
+        if (left_mask != 0xFF) {
+            GC(8, left_mask);
+            fill_column(base + first, height);
+            first++;
+        }
+        if (right_mask != 0xFF) {
+            GC(8, right_mask);
+            fill_column(base + last, height);
+            last--;
+        }
+        if (first <= last) {
+            int n = last - first + 1;
+            GC(8, 0xFF);
+            base += first;
+            while (height-- > 0) {
+                memset((void *)base, 0xFF, n);
+                base += ROW_BYTES;
             }
-            
-            /* Right edge */
-            outp(0x3CE, 0x08);
-            outp(0x3CF, right_mask);
-            video[offset + end_byte] = video[offset + end_byte];
-            video[offset + end_byte] = 0xFF;
         }
     }
-    
-    /* Reset all registers to safe defaults */
-    outp(0x3CE, 0x00);  /* Set/Reset Register */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x01);  /* Disable Set/Reset */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08);  /* Reset bit mask */
-    outp(0x3CF, 0xFF);
-    outp(0x3CE, 0x05);  /* Write mode 0 */
-    outp(0x3CF, 0x00);
+
+    GC(1, 0x00);
+    GC(8, 0xFF);
 }
 
 void draw_rect(int x, int y, int width, int height, unsigned char color) {
-    int i;
-    for (i = 0; i < width; i++) {
-        set_pixel(x + i, y, color);
-        set_pixel(x + i, y + height - 1, color);
-    }
-    for (i = 0; i < height; i++) {
-        set_pixel(x, y + i, color);
-        set_pixel(x + width - 1, y + i, color);
-    }
+    draw_filled_rect(x, y, width, 1, color);
+    draw_filled_rect(x, y + height - 1, width, 1, color);
+    draw_filled_rect(x, y, 1, height, color);
+    draw_filled_rect(x + width - 1, y, 1, height, color);
 }
 
+/* Fill the visible page.  The map and status bar caches no longer match. */
 void clear_screen(unsigned char color) {
-    volatile unsigned char *video;
-    unsigned int i;
-    unsigned char plane;
-
-    video = (volatile unsigned char *)0xA0000;
-    
-    /* Clear each plane */
-    for (plane = 0; plane < 4; plane++) {
-        /* Select plane */
-        outp(0x3C4, 0x02);  /* Map Mask register */
-        outp(0x3C5, 1 << plane);
-        
-        /* Fill plane with appropriate value */
-        if (color & (1 << plane)) {
-            for (i = 0; i < 28000; i++) {
-                video[i] = 0xFF;
-            }
-        } else {
-            for (i = 0; i < 28000; i++) {
-                video[i] = 0x00;
-            }
-        }
-    }
-    
-    /* Reset to all planes */
-    outp(0x3C4, 0x02);
-    outp(0x3C5, 0x0F);
+    draw_filled_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, color);
+    invalidate_view();
+    invalidate_ui();
 }
 
 /* Simple 5x7 font data for essential characters */
@@ -309,181 +313,150 @@ static const unsigned char font_data[96][7] = {
     {0x00,0x00,0x08,0x15,0x02,0x00,0x00}, /* ~ */
 };
 
-/*
- * Fast draw_char using Set/Reset mode.  EGA registers are set up once,
- * then each font row is expanded to a 10-bit pattern (2x horizontal
- * scale), placed into byte-aligned positions, and written with a single
- * Bit Mask change per byte.  ~90 port I/O ops vs ~700 for the old
- * per-pixel draw_filled_rect approach.
- */
+/* 5-bit glyph row doubled horizontally to 10 bits */
+static const unsigned short glyph_x2[32] = {
+    0x000,0x003,0x00C,0x00F,0x030,0x033,0x03C,0x03F,
+    0x0C0,0x0C3,0x0CC,0x0CF,0x0F0,0x0F3,0x0FC,0x0FF,
+    0x300,0x303,0x30C,0x30F,0x330,0x333,0x33C,0x33F,
+    0x3C0,0x3C3,0x3CC,0x3CF,0x3F0,0x3F3,0x3FC,0x3FF
+};
+
+/* Draw a character without touching its background (10x14 pixels). */
 void draw_char(int x, int y, char c, unsigned char color) {
-    volatile unsigned char *video = (volatile unsigned char *)0xA0000;
-    int char_index, i, j;
-    int base_byte, bit_off;
+    const unsigned char *glyph;
+    int i, b, r, col, shift;
 
-    if (c < 32 || c > 126)
-        return;
-    char_index = c - 32;
-    base_byte = x / 8;
-    bit_off = x % 8;
+    if (c <= 32 || c > 126 || x < 0 || y < 0) return;
+    glyph = font_data[c - 32];
+    col = x >> 3;
+    shift = 14 - (x & 7);
 
-    /* Write mode 0, Set/Reset enabled for all planes */
-    outp(0x3CE, 0x05); outp(0x3CF, 0x00);
-    outp(0x3CE, 0x01); outp(0x3CF, 0x0F);
-    outp(0x3CE, 0x00); outp(0x3CF, color);
+    GC(0, color);
+    GC(1, 0x0F);
 
-    for (i = 0; i < 7; i++) {
-        unsigned char glyph = font_data[char_index][i];
-        unsigned short fg_bits = 0;
-        unsigned long fg_placed;
-        unsigned char fb[3];
-        int sy = y + i * 2;
-        int off0 = sy * 80 + base_byte;
-        int off1 = off0 + 80;
-        int b;
-
-        /* Expand 5-bit glyph row to 10-bit pattern (2x scale) */
-        for (j = 0; j < 5; j++) {
-            if (glyph & (0x10 >> j))
-                fg_bits |= (unsigned short)(3 << (8 - j * 2));
-        }
-
-        /* Place 10-bit pattern into 3-byte span at bit_off */
-        fg_placed = (unsigned long)fg_bits << (14 - bit_off);
-        fb[0] = (unsigned char)(fg_placed >> 16);
-        fb[1] = (unsigned char)(fg_placed >> 8);
-        fb[2] = (unsigned char)(fg_placed);
-
+    for (i = 0; i < 7; i++, y += 2) {
+        unsigned long bits = (unsigned long)glyph_x2[glyph[i] & 0x1F] << shift;
+        volatile unsigned char *p = VRAM + y * ROW_BYTES + col;
         for (b = 0; b < 3; b++) {
-            if (fb[b] == 0) continue;
-            outp(0x3CE, 0x08);
-            outp(0x3CF, fb[b]);
-            /* Latch read + Set/Reset write for both scanlines (2x vert) */
-            video[off0 + b] = video[off0 + b];
-            video[off0 + b] = 0xFF;
-            video[off1 + b] = video[off1 + b];
-            video[off1 + b] = 0xFF;
+            unsigned char m = (unsigned char)(bits >> (16 - b * 8));
+            if (m == 0 || col + b >= ROW_BYTES) continue;
+            GC(8, m);
+            for (r = 0; r < 2; r++)
+                if (y + r < SCREEN_HEIGHT)
+                    latch_fill(p + b + r * ROW_BYTES);
         }
     }
 
-    /* Restore defaults */
-    outp(0x3CE, 0x01); outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08); outp(0x3CF, 0xFF);
+    GC(1, 0x00);
+    GC(8, 0xFF);
 }
 
 /*
- * Draw a character with a background colour in a single pass per plane.
- * Each 12x14 pixel cell (10px glyph + 2px gap, 7 font rows x 2 vscale)
- * is written without any visible flicker: for each plane, every pixel
- * in the cell is set to either the foreground or background plane bit
- * in one read-modify-write per byte.
+ * Draw a character cell (12x14 pixels) including its background.
+ * Planes where fg and bg agree come from Set/Reset; the rest take the glyph
+ * (or its inverse) as CPU data, so there is normally a single pass and no
+ * moment where the cell is blank.
  */
 static void draw_char_bg(int x, int y, char c,
-                          unsigned char fg, unsigned char bg) {
-    volatile unsigned char *video = (volatile unsigned char *)0xA0000;
-    int char_index, plane, i, j, b;
-    int base_byte, bit_off;
-    unsigned long cell_placed;
-    unsigned char cmask[3]; /* cell-occupancy mask per byte */
+                         unsigned char fg, unsigned char bg) {
+    unsigned char rows[3][7];
+    unsigned char cell_mask[3];
+    unsigned char same = (unsigned char)(~(fg ^ bg) & 15);
+    unsigned char planes[2];
+    unsigned long bits;
+    const unsigned char *glyph;
+    int i, b, pass, shift, col;
 
     if (c < 32 || c > 126) c = ' ';
-    char_index = c - 32;
-    base_byte = x / 8;
-    bit_off = x % 8;
+    if (x < 0 || y < 0 || y + 14 > SCREEN_HEIGHT) return;
+    glyph = font_data[c - 32];
+    col = x >> 3;
+    shift = 14 - (x & 7);
 
-    /* 12-pixel cell mask placed into byte positions */
-    cell_placed = (unsigned long)0xFFF << (12 - bit_off);
-    cmask[0] = (unsigned char)(cell_placed >> 16);
-    cmask[1] = (unsigned char)(cell_placed >> 8);
-    cmask[2] = (unsigned char)(cell_placed);
+    bits = (unsigned long)0xFFF << (shift - 2);
+    for (b = 0; b < 3; b++)
+        cell_mask[b] = (unsigned char)(bits >> (16 - b * 8));
+    for (i = 0; i < 7; i++) {
+        bits = (unsigned long)glyph_x2[glyph[i] & 0x1F] << shift;
+        rows[0][i] = (unsigned char)(bits >> 16);
+        rows[1][i] = (unsigned char)(bits >> 8);
+        rows[2][i] = (unsigned char)bits;
+    }
 
-    /* Direct plane writes — no Set/Reset */
-    outp(0x3CE, 0x05); outp(0x3CF, 0x00);  /* Write mode 0 */
-    outp(0x3CE, 0x01); outp(0x3CF, 0x00);  /* Disable Set/Reset */
-    outp(0x3CE, 0x08); outp(0x3CF, 0xFF);  /* Full bit mask */
+    planes[0] = (unsigned char)(fg & ~bg & 15);   /* data = glyph */
+    planes[1] = (unsigned char)(~fg & bg & 15);   /* data = inverted glyph */
+    if (planes[0] || !planes[1]) planes[0] |= same;
+    else planes[1] |= same;
 
-    for (plane = 0; plane < 4; plane++) {
-        unsigned char fg_bit = (fg >> plane) & 1;
-        unsigned char bg_bit = (bg >> plane) & 1;
-
-        outp(0x3CE, 0x04); outp(0x3CF, (unsigned char)plane);  /* Read plane */
-        outp(0x3C4, 0x02); outp(0x3C5, (unsigned char)(1 << plane)); /* Write plane */
-
-        for (i = 0; i < 7; i++) {
-            unsigned char glyph = font_data[char_index][i];
-            unsigned short fg_pattern = 0;
-            unsigned long fg_placed_l;
-            unsigned char fmask[3], pval[3];
-            int sy, off0, off1;
-
-            for (j = 0; j < 5; j++) {
-                if (glyph & (0x10 >> j))
-                    fg_pattern |= (unsigned short)(3 << (8 - j * 2));
-            }
-
-            fg_placed_l = (unsigned long)fg_pattern << (14 - bit_off);
-            fmask[0] = (unsigned char)(fg_placed_l >> 16);
-            fmask[1] = (unsigned char)(fg_placed_l >> 8);
-            fmask[2] = (unsigned char)(fg_placed_l);
-
-            /* Plane value for each byte: fg pixels get fg_bit, bg pixels get bg_bit */
-            for (b = 0; b < 3; b++) {
-                if (fg_bit && bg_bit)
-                    pval[b] = cmask[b];
-                else if (!fg_bit && !bg_bit)
-                    pval[b] = 0;
-                else if (fg_bit)
-                    pval[b] = fmask[b];
-                else
-                    pval[b] = cmask[b] & ~fmask[b];
-            }
-
-            sy = y + i * 2;
-            off0 = sy * 80 + base_byte;
-            off1 = off0 + 80;
-
-            for (b = 0; b < 3; b++) {
-                if (cmask[b]) {
-                    unsigned char v;
-                    v = video[off0 + b];
-                    video[off0 + b] = (v & ~cmask[b]) | pval[b];
-                    v = video[off1 + b];
-                    video[off1 + b] = (v & ~cmask[b]) | pval[b];
-                }
+    GC(0, fg);
+    GC(1, same);
+    for (pass = 0; pass < 2; pass++) {
+        unsigned char flip = pass ? 0xFF : 0x00;
+        if (!planes[pass]) continue;
+        SEQ(2, planes[pass]);
+        for (b = 0; b < 3; b++) {
+            volatile unsigned char *p = VRAM + y * ROW_BYTES + col + b;
+            if (!cell_mask[b] || col + b >= ROW_BYTES) continue;
+            GC(8, cell_mask[b]);
+            for (i = 0; i < 7; i++) {
+                unsigned char v = (unsigned char)(rows[b][i] ^ flip);
+                latch_write(p, v);
+                latch_write(p + ROW_BYTES, v);
+                p += ROW_BYTES * 2;
             }
         }
     }
+    SEQ(2, 0x0F);
+    GC(1, 0x00);
+    GC(8, 0xFF);
+}
 
-    /* Restore: all planes writable */
-    outp(0x3C4, 0x02); outp(0x3C5, 0x0F);
+/* Fixed-width text with background, padded with spaces to field_chars */
+static void draw_text_bg(int x, int y, const char *text, int field_chars,
+                         unsigned char fg, unsigned char bg) {
+    int i;
+    for (i = 0; i < field_chars; i++) {
+        draw_char_bg(x + i * 12, y, *text ? *text : ' ', fg, bg);
+        if (*text) text++;
+    }
 }
 
 /*
- * Draw a fixed-width text field with a background colour.
- * Draws exactly field_chars characters, padding short strings with spaces.
- * Each character cell is written atomically (no flicker).
+ * Status fields: like draw_text_bg, but remembers what each field shows and
+ * only draws the characters that changed.
  */
-static void draw_text_bg(int x, int y, const char *text,
-                          int field_chars,
-                          unsigned char fg, unsigned char bg) {
-    int i;
-    int len;
+enum { F_FUNDS, F_POP, F_DATE, F_TOOL, F_DEMAND_R, F_DEMAND_C, F_DEMAND_I, NUM_FIELDS };
+#define FIELD_MAX 24
+static struct {
+    char text[FIELD_MAX];
+    unsigned char fg, bg;
+} fields[NUM_FIELDS];
+static int status_frame_drawn = 0;
+static int menu_bar_drawn = -1;     /* -1 = never, else highlighted menu + 1 */
 
-    for (len = 0; text[len]; len++) {}
+void invalidate_ui(void) {
+    memset(fields, 0, sizeof(fields));
+    status_frame_drawn = 0;
+    menu_bar_drawn = -1;
+}
 
+static void draw_field(int id, int x, int y, const char *text, int field_chars,
+                       unsigned char fg, unsigned char bg) {
+    int i, recolour = fields[id].fg != fg || fields[id].bg != bg;
     for (i = 0; i < field_chars; i++) {
-        draw_char_bg(x + i * 12, y, i < len ? text[i] : ' ', fg, bg);
+        char c = *text ? *text++ : ' ';
+        if (recolour || fields[id].text[i] != c) {
+            fields[id].text[i] = c;
+            draw_char_bg(x + i * 12, y, c, fg, bg);
+        }
     }
+    fields[id].fg = fg;
+    fields[id].bg = bg;
 }
 
 void draw_text(int x, int y, const char* text, unsigned char color) {
-    int i;
-    int cursor_x = x;
-
-    for (i = 0; text[i] != '\0'; i++) {
-        draw_char(cursor_x, y, text[i], color);
-        cursor_x += 12;  /* 5*2 pixels wide + 2px gap */
-    }
+    for (; *text; text++, x += 12)      /* 10 pixels wide + 2 gap */
+        draw_char(x, y, *text, color);
 }
 
 void draw_number(int x, int y, long num, unsigned char color) {
@@ -492,800 +465,483 @@ void draw_number(int x, int y, long num, unsigned char color) {
     draw_text(x, y, buffer, color);
 }
 
-/*
- * Render a 16x16 pixel-art tile directly to EGA memory.
- * Exploits the fact that tiles are always placed at 16px-aligned X positions,
- * so each row spans exactly 2 bytes (16 pixels / 8 pixels-per-byte).
- * Writes one plane at a time to minimise EGA register switches.
- */
-static void draw_tile_pixels(int sx, int sy, TileArt pixels) {
-    volatile unsigned char *video;
-    int y, x, plane;
-    unsigned char plane_bit;
+/* ---- Building tile images ---- */
 
-    video = (volatile unsigned char *)0xA0000;
-
-    /* Ensure clean EGA state for direct plane writes */
-    outp(0x3CE, 0x05);  /* Write mode 0 */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x01);  /* Disable Set/Reset */
-    outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08);  /* Full bit mask */
-    outp(0x3CF, 0xFF);
-
-    for (plane = 0; plane < 4; plane++) {
-        plane_bit = (unsigned char)(1 << plane);
-
-        /* Select this plane via Map Mask */
-        outp(0x3C4, 0x02);
-        outp(0x3C5, plane_bit);
-
-        for (y = 0; y < 16; y++) {
-            unsigned char byte0 = 0, byte1 = 0;
-            int offset;
-
-            if (sy + y < 0 || sy + y >= SCREEN_HEIGHT) continue;
-            offset = (sy + y) * 80 + sx / 8;
-
-            /* Pack 8 pixels into each byte for this plane */
-            for (x = 0; x < 8; x++) {
-                if (pixels[y][x] & plane_bit)
-                    byte0 |= (unsigned char)(0x80 >> x);
-                if (pixels[y][x + 8] & plane_bit)
-                    byte1 |= (unsigned char)(0x80 >> x);
+/* rotation 0=0deg, 1=90CW, 2=180, 3=270CW */
+static void rotate_tile(TileArt src, unsigned char dst[16][16], int rotation) {
+    int x, y;
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++)
+            switch (rotation) {
+                case 0:  dst[y][x] = src[y][x]; break;
+                case 1:  dst[y][x] = src[15 - x][y]; break;
+                case 2:  dst[y][x] = src[15 - y][15 - x]; break;
+                default: dst[y][x] = src[x][15 - y]; break;
             }
+}
 
-            video[offset]     = byte0;
-            video[offset + 1] = byte1;
+/* Cut one 16x16 cell out of a larger image */
+static void cut_tile(const unsigned char *art, int art_width, int cell,
+                     unsigned char dst[16][16]) {
+    int y, cells = art_width / 16;
+    art += (cell / cells) * 16 * art_width + (cell % cells) * 16;
+    for (y = 0; y < 16; y++)
+        memcpy(dst[y], art + y * art_width, 16);
+}
+
+/* Road shapes: 0=horizontal, 1=vertical, 2-5=turn rotated 0-3 */
+static void build_road(int shape, unsigned char px[16][16]) {
+    if (shape == 0)      rotate_tile(tile_roadhoriz, px, 0);
+    else if (shape == 1) rotate_tile(tile_roadvert, px, 0);
+    else                 rotate_tile(tile_roadturn, px, shape - 2);
+}
+
+static void build_visual(int id, unsigned char px[16][16]) {
+    int x, y;
+    if (id >= V_AIRPORT) {
+        cut_tile(&tile_airport[0][0], 96, id - V_AIRPORT, px);
+    } else if (id >= V_BLOCK) {
+        cut_tile(block_art[(id - V_BLOCK) / 9], 48, (id - V_BLOCK) % 9, px);
+    } else if (id >= V_PLINE) {
+        /* Power line over grass (0), road shape (1-6) or rail (7-8) */
+        unsigned char wire[16][16];
+        int base = (id - V_PLINE) % 9;
+        if (base == 0)     memset(px, COLOR_GREEN, 256);
+        else if (base < 7) build_road(base - 1, px);
+        else               rotate_tile(tile_rail1, px, base - 7);
+        rotate_tile(tile_powerline, wire, (id - V_PLINE) / 9);
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                if (wire[y][x] != COLOR_TRANSPARENT)
+                    px[y][x] = wire[y][x];
+    } else if (id >= V_RAIL) {
+        rotate_tile(tile_rail1, px, id - V_RAIL);
+    } else if (id >= V_ROAD) {
+        build_road(id - V_ROAD, px);
+    } else if (id >= V_SINGLE) {
+        rotate_tile(single_art[id - V_SINGLE], px, 0);
+    } else {
+        memset(px, id - V_SOLID, 256);
+    }
+}
+
+static void pack_visual(int id) {
+    unsigned char px[16][16];
+    int plane, x, y;
+    build_visual(id, px);
+    memset(packed_tiles[id], 0, sizeof(packed_tiles[id]));
+    for (plane = 0; plane < 4; plane++)
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                if (px[y][x] & (1 << plane))
+                    packed_tiles[id][plane][y * 2 + (x >> 3)] |=
+                        (unsigned char)(0x80 >> (x & 7));
+    packed_ready[id] = 1;
+}
+
+/* Copy a packed tile from memory to display offset dst */
+static void upload_visual(int id, unsigned int dst, int stride) {
+    int plane, y;
+    if (!packed_ready[id]) pack_visual(id);
+    for (plane = 0; plane < 4; plane++) {
+        const unsigned char *s = packed_tiles[id][plane];
+        volatile unsigned char *d = VRAM + dst;
+        SEQ(2, 1 << plane);
+        for (y = 0; y < 16; y++) {
+            d[0] = s[0];
+            d[1] = s[1];
+            s += 2;
+            d += stride;
         }
     }
-
-    /* Restore: all planes enabled */
-    outp(0x3C4, 0x02);
-    outp(0x3C5, 0x0F);
+    SEQ(2, 0x0F);
 }
 
-/*
- * Rotate a 16x16 tile: rotation 0=0deg, 1=90CW, 2=180, 3=270CW.
- * 90CW: dst[y][x] = src[15-x][y]
- */
-static void rotate_tile(const unsigned char src[16][16],
-                        unsigned char dst[16][16], int rotation) {
-    int x, y;
-    if (rotation == 0) {
-        memcpy(dst, src, 256);
-    } else if (rotation == 1) {
-        for (y = 0; y < 16; y++)
-            for (x = 0; x < 16; x++)
-                dst[y][x] = src[15 - x][y];
-    } else if (rotation == 2) {
-        for (y = 0; y < 16; y++)
-            for (x = 0; x < 16; x++)
-                dst[y][x] = src[15 - y][15 - x];
-    } else {
-        for (y = 0; y < 16; y++)
-            for (x = 0; x < 16; x++)
-                dst[y][x] = src[x][15 - y];
+/* Draw a tile at a display offset */
+static void blit_visual(int id, unsigned int dst) {
+    volatile unsigned char *s, *d;
+    int y;
+
+    if (!cache_offset[id]) {
+        if (cache_used >= cache_slots) {        /* small card: draw from RAM */
+            upload_visual(id, dst, ROW_BYTES);
+            return;
+        }
+        cache_offset[id] = (unsigned short)(CACHE_BASE + cache_used * 32);
+        cache_used++;
+        upload_visual(id, cache_offset[id], 2);
     }
+
+    /* Must stay byte-sized: the latches hold one byte per plane */
+    GC(5, 0x01);
+    s = VRAM + cache_offset[id];
+    d = VRAM + dst;
+    for (y = 0; y < 4; y++) {
+        d[0] = s[0];                 d[1] = s[1];
+        d[ROW_BYTES] = s[2];         d[ROW_BYTES + 1] = s[3];
+        d[ROW_BYTES * 2] = s[4];     d[ROW_BYTES * 2 + 1] = s[5];
+        d[ROW_BYTES * 3] = s[6];     d[ROW_BYTES * 3 + 1] = s[7];
+        s += 8;
+        d += ROW_BYTES * 4;
+    }
+    GC(5, 0x00);
 }
 
+/* ---- Choosing the image for a map tile ---- */
+
 /*
- * Compute a 4-bit neighbor bitmask for same-type tiles.
- * N=1, S=2, E=4, W=8
+ * 4-bit mask of neighbours of the same type: N=1, S=2, E=4, W=8.
+ * Roads and rails also connect to power lines strung over them.
  */
-unsigned char neighbor_mask(GameState *game,
-                           unsigned short mx, unsigned short my,
-                           unsigned char tile_type) {
+unsigned char neighbor_mask(GameState *game, unsigned short mx,
+                            unsigned short my, unsigned char tile_type) {
+    const Tile *t = &game->map[my][mx];
     unsigned char mask = 0;
-    unsigned char t;
-    if (my > 0) {
-        t = game->map[my - 1][mx].type;
-        if (t == tile_type ||
-            (t == TILE_POWER_LINE && game->map[my - 1][mx].development == tile_type))
-            mask |= 1;  /* N */
-    }
-    if (my + 1 < MAP_HEIGHT) {
-        t = game->map[my + 1][mx].type;
-        if (t == tile_type ||
-            (t == TILE_POWER_LINE && game->map[my + 1][mx].development == tile_type))
-            mask |= 2;  /* S */
-    }
-    if (mx + 1 < MAP_WIDTH) {
-        t = game->map[my][mx + 1].type;
-        if (t == tile_type ||
-            (t == TILE_POWER_LINE && game->map[my][mx + 1].development == tile_type))
-            mask |= 4;  /* E */
-    }
-    if (mx > 0) {
-        t = game->map[my][mx - 1].type;
-        if (t == tile_type ||
-            (t == TILE_POWER_LINE && game->map[my][mx - 1].development == tile_type))
-            mask |= 8;  /* W */
-    }
+#define SAME(p) ((p)->type == tile_type || \
+                 ((p)->type == TILE_POWER_LINE && (p)->development == tile_type))
+    if (my > 0 && SAME(t - MAP_WIDTH)) mask |= 1;
+    if (my + 1 < MAP_HEIGHT && SAME(t + MAP_WIDTH)) mask |= 2;
+    if (mx + 1 < MAP_WIDTH && SAME(t + 1)) mask |= 4;
+    if (mx > 0 && SAME(t - 1)) mask |= 8;
+#undef SAME
     return mask;
 }
 
-/*
- * Road tile selection table, indexed by neighbor bitmask.
- * art: 0=horiz, 1=vert, 2=turn.  rot: rotation (0-3).
- */
-const RoadTableEntry road_table[16] = {
-    {0, 0}, /* 0:  isolated  -> horiz */
-    {1, 0}, /* 1:  N         -> vert */
-    {1, 0}, /* 2:  S         -> vert */
-    {1, 0}, /* 3:  N+S       -> vert */
-    {0, 0}, /* 4:  E         -> horiz */
-    {2, 1}, /* 5:  N+E       -> turn 90CW */
-    {2, 2}, /* 6:  S+E       -> turn 180 */
-    {1, 0}, /* 7:  N+S+E     -> vert (no T) */
-    {0, 0}, /* 8:  W         -> horiz */
-    {2, 0}, /* 9:  N+W       -> turn 0 */
-    {2, 3}, /* 10: S+W       -> turn 270CW */
-    {1, 0}, /* 11: N+S+W     -> vert (no T) */
-    {0, 0}, /* 12: E+W       -> horiz */
-    {0, 0}, /* 13: N+E+W     -> horiz (no T) */
-    {0, 0}, /* 14: S+E+W     -> horiz (no T) */
-    {0, 0}, /* 15: all       -> horiz (no cross) */
+/* Road shape (see build_road) by neighbour mask; no T or cross art yet */
+static const unsigned char road_shape[16] = {
+    0, 1, 1, 1, 0, 3, 4, 1, 0, 2, 5, 1, 0, 0, 0, 0
 };
 
-/*
- * Extended road neighbor mask: treats TILE_ROAD and power-line-on-road
- * as road neighbors, so roads visually connect to power-line overlays.
- */
-static unsigned char road_neighbor_mask_ext(GameState *game,
-                                            unsigned short mx,
-                                            unsigned short my) {
-    unsigned char mask = 0;
-    unsigned char t;
-    if (my > 0) {
-        t = game->map[my - 1][mx].type;
-        if (t == TILE_ROAD ||
-            (t == TILE_POWER_LINE && game->map[my - 1][mx].development == TILE_ROAD))
-            mask |= 1;
-    }
-    if (my + 1 < MAP_HEIGHT) {
-        t = game->map[my + 1][mx].type;
-        if (t == TILE_ROAD ||
-            (t == TILE_POWER_LINE && game->map[my + 1][mx].development == TILE_ROAD))
-            mask |= 2;
-    }
-    if (mx + 1 < MAP_WIDTH) {
-        t = game->map[my][mx + 1].type;
-        if (t == TILE_ROAD ||
-            (t == TILE_POWER_LINE && game->map[my][mx + 1].development == TILE_ROAD))
-            mask |= 4;
-    }
-    if (mx > 0) {
-        t = game->map[my][mx - 1].type;
-        if (t == TILE_ROAD ||
-            (t == TILE_POWER_LINE && game->map[my][mx - 1].development == TILE_ROAD))
-            mask |= 8;
-    }
-    return mask;
+int road_is_turn(unsigned char mask) {
+    return road_shape[mask & 15] >= 2;
 }
 
-/*
- * Composite two 16x16 tiles: overlay non-zero pixels over base.
- */
-/* Forward declaration */
-static void draw_overlay_tile(int screen_x, int screen_y, int tile_px,
-                              unsigned char level, unsigned char color);
-
-static void composite_tiles(const unsigned char base[16][16],
-                            const unsigned char overlay[16][16],
-                            unsigned char out[16][16]) {
-    int y, x;
-    for (y = 0; y < 16; y++)
-        for (x = 0; x < 16; x++)
-            out[y][x] = (overlay[y][x] != COLOR_TRANSPARENT) ? overlay[y][x] : base[y][x];
+/* Power lines join other lines and power plants */
+static int powerline_is_vertical(GameState *game, int mx, int my) {
+    const Tile *t = &game->map[my][mx];
+#define WIRE(p) ((p)->type == TILE_POWER_LINE || (p)->type == TILE_POWER_PLANT)
+    if (mx > 0 && WIRE(t - 1)) return 0;
+    if (mx + 1 < MAP_WIDTH && WIRE(t + 1)) return 0;
+    return (my > 0 && WIRE(t - MAP_WIDTH)) ||
+           (my + 1 < MAP_HEIGHT && WIRE(t + MAP_WIDTH));
+#undef WIRE
 }
 
-/*
- * Neighbor mask for power lines: counts adjacent TILE_POWER_LINE tiles
- * and TILE_POWER_PLANT tiles (any sub-position) as neighbors.
- */
-static unsigned char powerline_neighbor_mask(GameState *game,
-                                             unsigned short mx,
-                                             unsigned short my) {
-    unsigned char mask = 0;
-    unsigned char t;
-    if (my > 0) {
-        t = game->map[my - 1][mx].type;
-        if (t == TILE_POWER_LINE || t == TILE_POWER_PLANT) mask |= 1;
-    }
-    if (my + 1 < MAP_HEIGHT) {
-        t = game->map[my + 1][mx].type;
-        if (t == TILE_POWER_LINE || t == TILE_POWER_PLANT) mask |= 2;
-    }
-    if (mx + 1 < MAP_WIDTH) {
-        t = game->map[my][mx + 1].type;
-        if (t == TILE_POWER_LINE || t == TILE_POWER_PLANT) mask |= 4;
-    }
-    if (mx > 0) {
-        t = game->map[my][mx - 1].type;
-        if (t == TILE_POWER_LINE || t == TILE_POWER_PLANT) mask |= 8;
-    }
-    return mask;
-}
+static int tile_visual(GameState *game, int mx, int my) {
+    const Tile *t = &game->map[my][mx];
+    int cell = t->development;
+    unsigned int variant;
+    int mask;
 
-/*
- * Extract a 16x16 sub-tile from a larger tile art array and draw it.
- * sub_row/sub_col select which 16x16 cell within the multi-tile art.
- * art_width is the pixel width of the full art (e.g. 48 for 3x3).
- */
-static void draw_multitile_sub(int sx, int sy,
-                               const unsigned char *art,
-                               int art_width,
-                               int sub_row, int sub_col) {
-    unsigned char subtile[16][16];
-    int y, x;
-    int base_y = sub_row * 16;
-    int base_x = sub_col * 16;
+    switch (t->type) {
+        case TILE_GRASS:       return V_SOLID + COLOR_GREEN;
+        case TILE_WOODS:       return V_SINGLE + S_WOODS;
+        case TILE_RIVER:       return V_SINGLE + S_RIVER;
+        case TILE_DIRT:        return V_SINGLE + S_DIRT;
+        case TILE_PARK:        return V_SINGLE + S_PARK;
+        case TILE_POWER_PLANT: return V_BLOCK + B_COAL * 9 + cell % 9;
+        case TILE_POLICE:      return V_BLOCK + B_POLICE * 9 + cell % 9;
+        case TILE_FIRE:        return V_BLOCK + B_FIRE * 9 + cell % 9;
+        case TILE_HOSPITAL:    return V_BLOCK + B_HOSPITAL * 9 + cell % 9;
+        case TILE_AIRPORT:     return V_AIRPORT + cell % 36;
 
-    for (y = 0; y < 16; y++)
-        for (x = 0; x < 16; x++)
-            subtile[y][x] = art[(base_y + y) * art_width + (base_x + x)];
+        case TILE_ROAD:
+            mask = neighbor_mask(game, (unsigned short)mx, (unsigned short)my, TILE_ROAD);
+            return V_ROAD + road_shape[mask];
 
-    draw_tile_pixels(sx, sy, (const unsigned char (*)[16])subtile);
-}
+        case TILE_RAIL:
+            mask = neighbor_mask(game, (unsigned short)mx, (unsigned short)my, TILE_RAIL);
+            if (!(mask & 12)) return V_RAIL;
+            if (!(mask & 3))  return V_RAIL + 1;
+            return V_SOLID + COLOR_BROWN;       /* no junction art yet */
 
-/*
- * Draw a tile using context-aware art selection for roads, rail, and
- * multi-tile zones. For other tile types, falls back to draw_tile().
- */
-void draw_tile_in_context(int screen_x, int screen_y,
-                          GameState *game,
-                          unsigned short map_x, unsigned short map_y) {
-#if defined(TILE_COUNT) && TILE_COUNT > 0
-    unsigned char tile_type = game->map[map_y][map_x].type;
-    unsigned char mask;
-
-    /* 3x3 power plant: draw from powercoal art */
-    if (tile_type == TILE_POWER_PLANT) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        int sub_row = subpos / 3;
-        int sub_col = subpos % 3;
-        draw_multitile_sub(screen_x, screen_y,
-                           &tile_powercoal[0][0], 48,
-                           sub_row, sub_col);
-        return;
-    }
-
-    /* 3x3 residential zone: select art based on population state */
-    if (tile_type == TILE_RESIDENTIAL) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        int sub_row = subpos / 3;
-        int sub_col = subpos % 3;
-
-        if (game->map[map_y][map_x].population == 0) {
-            /* Unpopulated: draw from resunpop 48x48 art */
-            draw_multitile_sub(screen_x, screen_y,
-                               &tile_resunpop[0][0], 48,
-                               sub_row, sub_col);
-        } else {
-            /* Populated: select art by density with position-based variant */
-            const unsigned char *art;
-            unsigned short ax = map_x - sub_col;
-            unsigned short ay = map_y - sub_row;
-            unsigned int variant = (ax * 7 + ay * 13);
-            switch (game->map[map_y][map_x].density) {
-                case 0: {
-                    /* Low density: 10 variants (1x1 tiles drawn per sub-tile) */
-                    static const unsigned char (*lowden[])[16] = {
-                        tile_reslowden1, tile_reslowden2, tile_reslowden3,
-                        tile_reslowden4, tile_reslowden5, tile_reslowden6,
-                        tile_reslowden7, tile_reslowden8, tile_reslowden9,
-                        tile_reslowden10
-                    };
-                    /* Each sub-tile gets a different house using sub-position */
-                    unsigned int sv = (variant + sub_row * 3 + sub_col * 5) % 10;
-                    draw_tile_pixels(screen_x, screen_y, lowden[sv]);
-                    return;
-                }
-                case 1: {
-                    /* Medium density: 3x3 variants */
-                    static const unsigned char (*medden[])[48] = {
-                        &tile_resmedden2[0], &tile_resmedden3[0],
-                        &tile_resmedden5[0]
-                    };
-                    art = (const unsigned char *)medden[variant % 3];
-                } break;
-                default: {
-                    /* High density: 4 variants */
-                    switch (variant % 4) {
-                        case 0:  art = &tile_reshiden1[0][0]; break;
-                        case 1:  art = &tile_reshiden2[0][0]; break;
-                        case 2:  art = &tile_reshiden3[0][0]; break;
-                        default: art = &tile_reshiden4[0][0]; break;
-                    }
-                } break;
+        case TILE_POWER_LINE: {
+            int id = V_PLINE + (powerline_is_vertical(game, mx, my) ? 9 : 0);
+            if (cell == TILE_ROAD) {
+                mask = neighbor_mask(game, (unsigned short)mx, (unsigned short)my, TILE_ROAD);
+                return id + 1 + road_shape[mask];
             }
-            draw_multitile_sub(screen_x, screen_y, art, 48,
-                               sub_row, sub_col);
-        }
-        return;
-    }
-
-    /* 3x3 commercial zone: select art based on population state */
-    if (tile_type == TILE_COMMERCIAL) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        int sub_row = subpos / 3;
-        int sub_col = subpos % 3;
-
-        if (game->map[map_y][map_x].population == 0) {
-            draw_multitile_sub(screen_x, screen_y,
-                               &tile_comunpop[0][0], 48,
-                               sub_row, sub_col);
-        } else {
-            const unsigned char *art;
-            switch (game->map[map_y][map_x].density) {
-                case 0: {
-                    static const unsigned char (*comlow[])[48] = {
-                        tile_com_low_den0, tile_com_low_den1,
-                        tile_com_low_den2, tile_com_low_den3,
-                        tile_com_low_den4
-                    };
-                    unsigned short ax = map_x - sub_col;
-                    unsigned short ay = map_y - sub_row;
-                    art = (const unsigned char *)comlow[(ax * 7 + ay * 13) % 5];
-                } break;
-                case 1:  art = &tile_commed1[0][0];   break;
-                default: art = &tile_comcorp1[0][0];  break;
+            if (cell == TILE_RAIL) {
+                mask = neighbor_mask(game, (unsigned short)mx, (unsigned short)my, TILE_RAIL);
+                return id + 7 + ((mask & 12) && !(mask & 3) ? 1 : 0);
             }
-            draw_multitile_sub(screen_x, screen_y, art, 48,
-                               sub_row, sub_col);
+            return id;
         }
-        return;
-    }
 
-    /* 3x3 industrial zone: select art based on population state */
-    if (tile_type == TILE_INDUSTRIAL) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        int sub_row = subpos / 3;
-        int sub_col = subpos % 3;
-
-        if (game->map[map_y][map_x].population == 0) {
-            draw_multitile_sub(screen_x, screen_y,
-                               &tile_indunpop[0][0], 48,
-                               sub_row, sub_col);
-        } else {
-            const unsigned char *art;
-            switch (game->map[map_y][map_x].density) {
-                case 0: {
-                    unsigned short ax = map_x - sub_col;
-                    unsigned short ay = map_y - sub_row;
-                    if ((ax * 7 + ay * 13) % 2)
-                        art = &tile_indagri2[0][0];
-                    else
-                        art = &tile_indagri1[0][0];
-                } break;
-                case 1:  art = &tile_indmed1[0][0];   break;
-                default: {
-                    /* Pick variant from anchor position */
-                    unsigned short ax = map_x - sub_col;
-                    unsigned short ay = map_y - sub_row;
-                    switch ((ax * 7 + ay * 13) % 4) {
-                        case 0:  art = &tile_indheavy1[0][0]; break;
-                        case 1:  art = &tile_indheavy2[0][0]; break;
-                        case 2:  art = &tile_indheavy3[0][0]; break;
-                        default: art = &tile_indheavy4[0][0]; break;
-                    }
-                } break;
-            }
-            draw_multitile_sub(screen_x, screen_y, art, 48,
-                               sub_row, sub_col);
-        }
-        return;
-    }
-
-    /* 3x3 service buildings: police, fire, hospital */
-    if (tile_type == TILE_POLICE) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        draw_multitile_sub(screen_x, screen_y,
-                           &tile_policedepartment[0][0], 48,
-                           subpos / 3, subpos % 3);
-        return;
-    }
-    if (tile_type == TILE_FIRE) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        draw_multitile_sub(screen_x, screen_y,
-                           &tile_firestation[0][0], 48,
-                           subpos / 3, subpos % 3);
-        return;
-    }
-    if (tile_type == TILE_HOSPITAL) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        draw_multitile_sub(screen_x, screen_y,
-                           &tile_hospital[0][0], 48,
-                           subpos / 3, subpos % 3);
-        return;
-    }
-
-    /* 6x6 airport */
-    if (tile_type == TILE_AIRPORT) {
-        unsigned char subpos = game->map[map_y][map_x].development;
-        draw_multitile_sub(screen_x, screen_y,
-                           &tile_airport[0][0], 96,
-                           subpos / 6, subpos % 6);
-        return;
-    }
-
-    if (tile_type == TILE_ROAD) {
-        TileArt art;
-        unsigned char rot;
-        unsigned char entry_art;
-
-        mask = road_neighbor_mask_ext(game, map_x, map_y);
-        entry_art = road_table[mask].art;
-        rot = road_table[mask].rot;
-
-        if (entry_art == 0) art = tile_roadhoriz;
-        else if (entry_art == 1) art = tile_roadvert;
-        else art = tile_roadturn;
-
-        if (rot == 0) {
-            draw_tile_pixels(screen_x, screen_y, art);
-        } else {
-            unsigned char buf[16][16];
-            rotate_tile((const unsigned char (*)[16])art, buf, rot);
-            draw_tile_pixels(screen_x, screen_y,
-                             (const unsigned char (*)[16])buf);
-        }
-        return;
-    }
-
-    if (tile_type == TILE_POWER_LINE) {
-        unsigned char dev = game->map[map_y][map_x].development;
-        unsigned char pl_mask = powerline_neighbor_mask(game, map_x, map_y);
-        unsigned char pl_rot = 0;
-
-        /* Determine orientation: vertical if N/S neighbors only */
-        if ((pl_mask & 3) && !(pl_mask & 12))
-            pl_rot = 1;  /* vertical: rotate 90 */
-
-        if (dev == TILE_ROAD || dev == TILE_RAIL) {
-            /* Overlay on road or rail: draw base first, composite */
-            unsigned char base[16][16];
-            unsigned char overlay[16][16];
-            unsigned char comp[16][16];
-
-            if (dev == TILE_ROAD) {
-                unsigned char rd_mask = road_neighbor_mask_ext(game, map_x, map_y);
-                unsigned char rd_art = road_table[rd_mask].art;
-                unsigned char rd_rot = road_table[rd_mask].rot;
-                TileArt rd_src;
-
-                if (rd_art == 0) rd_src = tile_roadhoriz;
-                else if (rd_art == 1) rd_src = tile_roadvert;
-                else rd_src = tile_roadturn;
-
-                if (rd_rot == 0)
-                    memcpy(base, rd_src, 256);
-                else
-                    rotate_tile((const unsigned char (*)[16])rd_src, base, rd_rot);
+        case TILE_RESIDENTIAL:
+        case TILE_COMMERCIAL:
+        case TILE_INDUSTRIAL: {
+            int block;
+            cell %= 9;
+            /* Buildings vary by position so that they never change on redraw */
+            variant = (unsigned int)((mx - cell % 3) * 7 + (my - cell / 3) * 13);
+            if (t->type == TILE_RESIDENTIAL) {
+                if (!t->population) block = B_RES_EMPTY;
+                else if (t->density == 0)
+                    return V_SINGLE + S_HOUSE +
+                           (int)((variant + (cell / 3) * 3 + (cell % 3) * 5) % 10);
+                else if (t->density == 1) block = B_RES_MED + variant % 3;
+                else block = B_RES_HI + variant % 4;
+            } else if (t->type == TILE_COMMERCIAL) {
+                if (!t->population) block = B_COM_EMPTY;
+                else if (t->density == 0) block = B_COM_LOW + variant % 5;
+                else if (t->density == 1) block = B_COM_MED;
+                else block = B_COM_HI;
             } else {
-                /* Rail */
-                unsigned char rl_mask = neighbor_mask(game, map_x, map_y, TILE_RAIL);
-                if ((rl_mask & 12) && !(rl_mask & 3))
-                    rotate_tile(tile_rail1, base, 1);
-                else
-                    memcpy(base, tile_rail1, 256);
+                if (!t->population) block = B_IND_EMPTY;
+                else if (t->density == 0) block = B_IND_LOW + variant % 2;
+                else if (t->density == 1) block = B_IND_MED;
+                else block = B_IND_HI + variant % 4;
             }
-
-            if (pl_rot == 0)
-                memcpy(overlay, tile_powerline, 256);
-            else
-                rotate_tile(tile_powerline, overlay, pl_rot);
-
-            composite_tiles(base, overlay, comp);
-            draw_tile_pixels(screen_x, screen_y, (const unsigned char (*)[16])comp);
-        } else {
-            /* Standalone power line on grass: composite onto grass base */
-            unsigned char grass_base[16][16];
-            unsigned char overlay[16][16];
-            unsigned char comp[16][16];
-            memset(grass_base, COLOR_GREEN, 256);
-
-            if (pl_rot == 0)
-                memcpy(overlay, tile_powerline, 256);
-            else
-                rotate_tile(tile_powerline, overlay, pl_rot);
-
-            composite_tiles(grass_base, overlay, comp);
-            draw_tile_pixels(screen_x, screen_y,
-                             (const unsigned char (*)[16])comp);
+            return V_BLOCK + block * 9 + cell;
         }
-        return;
+        default:
+            return V_SOLID + get_tile_color(t->type);
     }
-
-    if (tile_type == TILE_RAIL) {
-        mask = neighbor_mask(game, map_x, map_y, TILE_RAIL);
-        /* Has N or S neighbor (and no E/W only) -> vertical (base tile) */
-        /* Has E or W neighbor (and no N/S only) -> horizontal (rotate 90) */
-        /* Both axes or turns -> fallback to solid colour */
-        if ((mask & 3) && !(mask & 12)) {
-            /* vertical */
-            draw_tile_pixels(screen_x, screen_y, tile_rail1);
-        } else if ((mask & 12) && !(mask & 3)) {
-            /* horizontal: rotate rail1 90CW */
-            unsigned char buf[16][16];
-            rotate_tile(tile_rail1, buf, 1);
-            draw_tile_pixels(screen_x, screen_y,
-                             (const unsigned char (*)[16])buf);
-        } else if (mask == 0) {
-            /* isolated rail: show vertical */
-            draw_tile_pixels(screen_x, screen_y, tile_rail1);
-        } else {
-            /* T/cross: solid colour fallback */
-            draw_filled_rect(screen_x, screen_y, TILE_SIZE, TILE_SIZE,
-                             get_tile_color(TILE_RAIL));
-        }
-        return;
-    }
-#endif
-
-    draw_tile(screen_x, screen_y, game->map[map_y][map_x].type);
 }
 
 unsigned char get_tile_color(unsigned char tile_type) {
-    switch (tile_type) {
-        case TILE_GRASS:        return COLOR_GREEN;
-        case TILE_RESIDENTIAL:  return COLOR_YELLOW;
-        case TILE_COMMERCIAL:   return COLOR_LIGHT_BLUE;
-        case TILE_INDUSTRIAL:   return COLOR_BROWN;
-        case TILE_ROAD:         return COLOR_DARK_GRAY;
-        case TILE_POWER_LINE:   return COLOR_LIGHT_GRAY;
-        case TILE_WATER:        return COLOR_BLUE;
-        case TILE_PARK:         return COLOR_LIGHT_GREEN;
-        case TILE_POLICE:       return COLOR_CYAN;
-        case TILE_FIRE:         return COLOR_RED;
-        case TILE_HOSPITAL:     return COLOR_WHITE;
-        case TILE_SCHOOL:       return COLOR_MAGENTA;
-        case TILE_POWER_PLANT:  return COLOR_LIGHT_RED;
-        case TILE_WATER_PUMP:   return COLOR_LIGHT_CYAN;
-        case TILE_RAIL:         return COLOR_BROWN;
-        case TILE_WOODS:        return COLOR_GREEN;
-        case TILE_RIVER:        return COLOR_BLUE;
-        case TILE_DIRT:         return COLOR_BROWN;
-        case TILE_AIRPORT:      return COLOR_LIGHT_GRAY;
-        default:                return COLOR_BLACK;
-    }
+    static const unsigned char colors[] = {
+        COLOR_GREEN, COLOR_YELLOW, COLOR_LIGHT_BLUE, COLOR_BROWN,
+        COLOR_DARK_GRAY, COLOR_LIGHT_GRAY, COLOR_BLUE, COLOR_LIGHT_GREEN,
+        COLOR_CYAN, COLOR_RED, COLOR_WHITE, COLOR_MAGENTA, COLOR_LIGHT_RED,
+        COLOR_LIGHT_CYAN, COLOR_BROWN, COLOR_BLACK, COLOR_GREEN, COLOR_BLUE,
+        COLOR_BROWN, COLOR_LIGHT_GRAY
+    };
+    return tile_type < sizeof(colors) ? colors[tile_type] : COLOR_BLACK;
 }
 
-/* Draw a tile based on its type */
-void draw_tile(int screen_x, int screen_y, unsigned char tile_type) {
-    /* Use pixel art if available for this tile type */
-#if defined(TILE_COUNT) && TILE_COUNT > 0
-    if (tile_type < NUM_TILE_TYPES && tile_art_map[tile_type] != NULL) {
-        draw_tile_pixels(screen_x, screen_y, tile_art_map[tile_type]);
-        return;
-    }
-#endif
+/* ---- Overlays ---- */
 
-    /* Fallback: solid colour fill */
-    draw_filled_rect(screen_x, screen_y, TILE_SIZE, TILE_SIZE,
-                     get_tile_color(tile_type));
+/* Overlay strength: 0=hidden, 1=checkerboard, 2=solid */
+#define TINT_LEVEL(v) ((v) < 20 ? 0 : (v) < 128 ? 1 : 2)
+
+/* Active overlays for a tile: bits 0-1 pollution, 2-3 crime, 4-5 power */
+static unsigned int tile_tint(const Tile *t, unsigned char flags) {
+    unsigned int tint = 0;
+    if (flags & OVERLAY_POLLUTION) tint |= TINT_LEVEL(t->pollution);
+    if (flags & OVERLAY_CRIME)     tint |= TINT_LEVEL(t->crime) << 2;
+    if (flags & OVERLAY_POWER) {
+        switch (t->type) {
+            case TILE_GRASS: case TILE_ROAD: case TILE_RAIL: case TILE_WATER:
+            case TILE_PARK: case TILE_WOODS: case TILE_RIVER: case TILE_DIRT:
+                break;
+            default:
+                tint |= (t->power ? 1 : 2) << 4;
+        }
+    }
+    return tint;
 }
 
-void draw_map(GameState* game) {
-    int screen_x, screen_y;
-    int map_x, map_y;
-    int tile_x, tile_y;
+/* Colour and level of overlay layer 0-2 in a tint */
+static int tint_layer(unsigned int tint, int layer, unsigned char *color) {
+    int level = (tint >> (layer * 2)) & 3;
+    *color = layer == 0 ? COLOR_BROWN : layer == 1 ? COLOR_RED :
+             level == 2 ? COLOR_LIGHT_RED : COLOR_LIGHT_GREEN;
+    return level;
+}
 
-    for (tile_y = 0; tile_y < VIEW_TILES_Y && tile_y + game->scroll_y < MAP_HEIGHT; tile_y++) {
-        for (tile_x = 0; tile_x < VIEW_TILES_X && tile_x + game->scroll_x < MAP_WIDTH; tile_x++) {
-            map_x = tile_x + game->scroll_x;
-            map_y = tile_y + game->scroll_y;
-            screen_x = tile_x * TILE_SIZE;
-            screen_y = tile_y * TILE_SIZE + MAP_Y_OFFSET;
+/* Stipple the overlay colours over a 16x16 tile */
+static void draw_tint(unsigned int dst, unsigned int tint) {
+    int layer, y;
+    unsigned char color;
+    GC(1, 0x0F);
+    for (layer = 0; layer < 3; layer++) {
+        volatile unsigned char *p = VRAM + dst;
+        int level = tint_layer(tint, layer, &color);
+        if (!level) continue;
+        GC(0, color);
+        GC(8, level == 2 ? 0xFF : 0xAA);
+        for (y = 0; y < 8; y++) {
+            latch_fill(p);
+            latch_fill(p + 1);
+            p += ROW_BYTES * 2;
+        }
+        if (level == 1) GC(8, 0x55);
+        p = VRAM + dst + ROW_BYTES;
+        for (y = 0; y < 8; y++) {
+            latch_fill(p);
+            latch_fill(p + 1);
+            p += ROW_BYTES * 2;
+        }
+    }
+    GC(1, 0x00);
+    GC(8, 0xFF);
+}
 
-            draw_tile_in_context(screen_x, screen_y, game, map_x, map_y);
+/* ---- Map drawing ---- */
+
+/* Forget what the map area shows; the next draw repaints all of it */
+void invalidate_view(void) {
+    memset(view_key, 0xFF, sizeof(view_key));
+}
+
+/* Clip a cell range to the viewport.  Returns 0 if nothing is left. */
+static int clip_cells(int *x0, int *y0, int *x1, int *y1) {
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 >= VIEW_TILES_X) *x1 = VIEW_TILES_X - 1;
+    if (*y1 >= VIEW_TILES_Y) *y1 = VIEW_TILES_Y - 1;
+    return *x0 <= *x1 && *y0 <= *y1;
+}
+
+static void invalidate_cells(int x0, int y0, int x1, int y1) {
+    int x, y;
+    if (!clip_cells(&x0, &y0, &x1, &y1)) return;
+    for (y = y0; y <= y1; y++)
+        for (x = x0; x <= x1; x++)
+            view_key[y][x] = KEY_INVALID;
+}
+
+/* Repaint the viewport cells in the range that no longer match the map */
+static void refresh_cells(GameState *game, int x0, int y0, int x1, int y1) {
+    int x, y;
+    if (!clip_cells(&x0, &y0, &x1, &y1)) return;
+    for (y = y0; y <= y1; y++) {
+        int my = y + game->scroll_y;
+        if (my >= MAP_HEIGHT) break;
+        for (x = x0; x <= x1; x++) {
+            int mx = x + game->scroll_x;
+            unsigned int key, dst;
+            if (mx >= MAP_WIDTH) break;
+            key = tile_visual(game, mx, my);
+            if (game->overlay_flags)
+                key |= tile_tint(&game->map[my][mx], game->overlay_flags) << TINT_SHIFT;
+            if (key == view_key[y][x]) continue;
+            view_key[y][x] = (unsigned short)key;
+            dst = (MAP_Y_OFFSET + y * TILE_SIZE) * ROW_BYTES + x * 2;
+            blit_visual(key & ((1 << TINT_SHIFT) - 1), dst);
+            if (key >> TINT_SHIFT)
+                draw_tint(dst, key >> TINT_SHIFT);
         }
     }
 }
 
-void draw_map_zoomed(GameState* game) {
-    int tile_px, vtx, vty;
-    int tile_x, tile_y, map_x, map_y;
-    int screen_x, screen_y;
-    unsigned char color;
+/* Viewport size in tiles for a zoom level */
+void get_view_size(int zoom, int *tiles_x, int *tiles_y) {
+    int px = TILE_SIZE >> zoom;
+    *tiles_x = SCREEN_WIDTH / px;
+    *tiles_y = (VIEW_TILES_Y * TILE_SIZE) / px;
+    if (*tiles_x > MAP_WIDTH) *tiles_x = MAP_WIDTH;
+    if (*tiles_y > MAP_HEIGHT) *tiles_y = MAP_HEIGHT;
+}
 
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
+/* The two colours of a zoomed tile's checkerboard (equal without overlay) */
+static void zoom_colors(const Tile *t, unsigned char flags,
+                        unsigned char *c0, unsigned char *c1) {
+    *c0 = *c1 = get_tile_color(t->type);
+    if (flags) {
+        unsigned int tint = tile_tint(t, flags);
+        unsigned char color;
+        int layer;
+        for (layer = 0; layer < 3; layer++) {
+            int level = tint_layer(tint, layer, &color);
+            if (level) *c0 = color;
+            if (level == 2) *c1 = color;
+        }
+    }
+}
 
-    /* Clear map area — zoomed view may not fill the screen */
-    draw_filled_rect(0, MAP_Y_OFFSET, 640, VIEW_TILES_Y * TILE_SIZE, COLOR_BLACK);
+/*
+ * Zoomed map: each tile is a small square.  Builds one row of tiles in RAM
+ * for all planes at once, then copies it to every scanline it covers.
+ * Even and odd scanlines differ only in the overlay checkerboard.
+ */
+static void draw_map_zoomed(GameState *game) {
+    static unsigned long plane_bits[16];    /* byte p = 0xFF if colour has bit p */
+    static unsigned long type_bits[256];    /* the same by tile type */
+    static unsigned char line[2][4][ROW_BYTES];
+    int px = TILE_SIZE >> game->zoom_level;
+    int per_byte = 8 / px;
+    unsigned long first_mask = (0xFFUL << (8 - px)) & 0xFF;
+    int tiles_x, tiles_y, tx, ty, i, plane, row;
 
-    for (tile_y = 0; tile_y < vty && tile_y + game->scroll_y < MAP_HEIGHT; tile_y++) {
-        for (tile_x = 0; tile_x < vtx && tile_x + game->scroll_x < MAP_WIDTH; tile_x++) {
-            map_x = tile_x + game->scroll_x;
-            map_y = tile_y + game->scroll_y;
-            screen_x = tile_x * tile_px;
-            screen_y = tile_y * tile_px + MAP_Y_OFFSET;
-            color = get_tile_color(game->map[map_y][map_x].type);
+    if (!plane_bits[1]) {
+        for (i = 0; i < 16; i++)
+            for (plane = 0; plane < 4; plane++)
+                if (i & (1 << plane))
+                    plane_bits[i] |= 0xFFUL << (plane * 8);
+        for (i = 0; i < 256; i++)
+            type_bits[i] = plane_bits[get_tile_color((unsigned char)i)];
+    }
+    first_mask *= 0x01010101UL;
+    get_view_size(game->zoom_level, &tiles_x, &tiles_y);
+    memset(line, 0, sizeof(line));
 
-            if (tile_px == 1) {
-                set_pixel(screen_x, screen_y, color);
+    for (ty = 0; ty < tiles_y; ty++) {
+        const Tile *t = &game->map[game->scroll_y + ty][game->scroll_x];
+        int top = MAP_Y_OFFSET + ty * px;
+        if (game->scroll_y + ty >= MAP_HEIGHT) break;
+        for (tx = 0; tx < tiles_x; ) {
+            unsigned long even = 0, odd = 0, mask = first_mask;
+            int col = tx * px / 8;
+            if (!game->overlay_flags) {
+                for (i = 0; i < per_byte; i++, t++) {
+                    even |= type_bits[t->type] & mask;
+                    mask >>= px;
+                }
+                tx += per_byte;
+                odd = even;
             } else {
-                draw_filled_rect(screen_x, screen_y, tile_px, tile_px, color);
+                for (i = 0; i < per_byte; i++, tx++, t++) {
+                    unsigned char c0, c1;
+                    unsigned long a, b;
+                    zoom_colors(t, game->overlay_flags, &c0, &c1);
+                    a = plane_bits[c0];
+                    b = plane_bits[c1];
+                    even |= ((a & 0xAAAAAAAAUL) | (b & 0x55555555UL)) & mask;
+                    odd  |= ((a & 0x55555555UL) | (b & 0xAAAAAAAAUL)) & mask;
+                    mask >>= px;
+                }
+            }
+            for (plane = 0; plane < 4; plane++) {
+                line[0][plane][col] = (unsigned char)even;
+                line[1][plane][col] = (unsigned char)odd;
+                even >>= 8;
+                odd >>= 8;
             }
         }
+        for (plane = 0; plane < 4; plane++) {
+            SEQ(2, 1 << plane);
+            for (row = top; row < top + px; row++)
+                memcpy((void *)(VRAM + row * ROW_BYTES), line[row & 1][plane], ROW_BYTES);
+        }
     }
+    SEQ(2, 0x0F);
 }
 
-void draw_single_tile(GameState* game, unsigned short map_x, unsigned short map_y) {
-    int screen_x, screen_y;
-    int tile_px, vtx, vty;
+/* Bring the map area up to date at any zoom level */
+void draw_map(GameState* game) {
+    if (game->zoom_level > 0)
+        draw_map_zoomed(game);
+    else
+        refresh_cells(game, 0, 0, VIEW_TILES_X - 1, VIEW_TILES_Y - 1);
+}
 
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
-
-    /* Only draw if visible in viewport */
-    if (map_x < game->scroll_x || map_x >= game->scroll_x + vtx ||
-        map_y < game->scroll_y || map_y >= game->scroll_y + vty)
-        return;
-
-    screen_x = (map_x - game->scroll_x) * tile_px;
-    screen_y = (map_y - game->scroll_y) * tile_px + MAP_Y_OFFSET;
+/* Remove a cursor drawn for the given tool at a map position */
+void erase_cursor(GameState *game, int map_x, int map_y, unsigned char tool) {
+    int size = get_tool_size(tool);
+    int x0 = map_x - size / 2 - game->scroll_x;
+    int y0 = map_y - size / 2 - game->scroll_y;
 
     if (game->zoom_level == 0) {
-        draw_tile_in_context(screen_x, screen_y, game, map_x, map_y);
+        refresh_cells(game, x0, y0, x0 + size - 1, y0 + size - 1);
     } else {
-        unsigned char color = get_tile_color(game->map[map_y][map_x].type);
-        if (tile_px == 1) {
-            set_pixel(screen_x, screen_y, color);
-        } else {
-            draw_filled_rect(screen_x, screen_y, tile_px, tile_px, color);
-        }
-    }
-
-    /* Apply active overlays on top of the tile */
-    if (game->overlay_flags & OVERLAY_POLLUTION) {
-        unsigned char poll = game->map[map_y][map_x].pollution;
-        if (poll > 0)
-            draw_overlay_tile(screen_x, screen_y, tile_px, poll, COLOR_BROWN);
-    }
-    if (game->overlay_flags & OVERLAY_CRIME) {
-        unsigned char crime = game->map[map_y][map_x].crime;
-        if (crime > 0)
-            draw_overlay_tile(screen_x, screen_y, tile_px, crime, COLOR_RED);
-    }
-    if (game->overlay_flags & OVERLAY_POWER) {
-        unsigned char t = game->map[map_y][map_x].type;
-        if (t != TILE_GRASS && t != TILE_ROAD && t != TILE_RAIL &&
-            t != TILE_WATER) {
-            if (game->map[map_y][map_x].power)
-                draw_overlay_tile(screen_x, screen_y, tile_px,
-                                  64, COLOR_LIGHT_GREEN);
-            else
-                draw_overlay_tile(screen_x, screen_y, tile_px,
-                                  192, COLOR_LIGHT_RED);
-        }
-    }
-}
-
-/*
- * Draw dithered overlay for a single tile at (screen_x, screen_y) with
- * the given size (tile_px).  'level' is 0-255 intensity; colour is
- * the EGA colour to stipple.  Uses a checkerboard bit mask so every
- * other pixel is tinted, giving a "transparent" look on EGA hardware.
- * Skips tiles below a threshold to keep the map readable.
- */
-static void draw_overlay_tile(int screen_x, int screen_y, int tile_px,
-                              unsigned char level, unsigned char color) {
-    volatile unsigned char *video = (volatile unsigned char *)0xA0000;
-    int row, col;
-    int start_byte, end_byte;
-    unsigned char left_mask, right_mask, checker;
-    int offset;
-    int x2, y2;
-
-    if (level < 20) return;  /* Skip negligible values */
-
-    x2 = screen_x + tile_px;
-    y2 = screen_y + tile_px;
-    if (x2 > SCREEN_WIDTH) x2 = SCREEN_WIDTH;
-    if (y2 > SCREEN_HEIGHT) y2 = SCREEN_HEIGHT;
-    if (screen_x < 0) screen_x = 0;
-    if (screen_y < 0) screen_y = 0;
-
-    /* Set up EGA write mode 0 with Set/Reset */
-    outp(0x3CE, 0x05); outp(0x3CF, 0x00);
-    outp(0x3CE, 0x01); outp(0x3CF, 0x0F);
-    outp(0x3CE, 0x00); outp(0x3CF, color);
-
-    start_byte = screen_x / 8;
-    end_byte = (x2 - 1) / 8;
-    left_mask = 0xFF >> (screen_x % 8);
-    right_mask = (unsigned char)(0xFF << (7 - ((x2 - 1) % 8)));
-
-    for (row = screen_y; row < y2; row++) {
-        /* Checkerboard: even rows use 0xAA, odd rows use 0x55 */
-        checker = (row & 1) ? 0x55 : 0xAA;
-
-        /* Higher intensity: use all pixels instead of checkerboard */
-        if (level >= 128) checker = 0xFF;
-
-        offset = row * 80;
-        if (start_byte == end_byte) {
-            unsigned char mask = left_mask & right_mask & checker;
-            outp(0x3CE, 0x08); outp(0x3CF, mask);
-            (void)video[offset + start_byte];
-            video[offset + start_byte] = 0xFF;
-        } else {
-            outp(0x3CE, 0x08); outp(0x3CF, left_mask & checker);
-            (void)video[offset + start_byte];
-            video[offset + start_byte] = 0xFF;
-            for (col = start_byte + 1; col < end_byte; col++) {
-                outp(0x3CE, 0x08); outp(0x3CF, checker);
-                (void)video[offset + col];
-                video[offset + col] = 0xFF;
-            }
-            outp(0x3CE, 0x08); outp(0x3CF, right_mask & checker);
-            (void)video[offset + end_byte];
-            video[offset + end_byte] = 0xFF;
-        }
-    }
-
-    /* Reset EGA registers */
-    outp(0x3CE, 0x01); outp(0x3CF, 0x00);
-    outp(0x3CE, 0x08); outp(0x3CF, 0xFF);
-}
-
-/*
- * Draw active overlays over the currently visible map area.
- * Works at any zoom level.  Called after the map tiles are drawn.
- */
-void draw_overlays(GameState *game) {
-    int tile_px, vtx, vty;
-    int tile_x, tile_y, map_x, map_y;
-    int screen_x, screen_y;
-
-    if (game->overlay_flags == OVERLAY_NONE) return;
-
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
-
-    for (tile_y = 0; tile_y < vty && tile_y + game->scroll_y < MAP_HEIGHT; tile_y++) {
-        for (tile_x = 0; tile_x < vtx && tile_x + game->scroll_x < MAP_WIDTH; tile_x++) {
-            map_x = tile_x + game->scroll_x;
-            map_y = tile_y + game->scroll_y;
-            screen_x = tile_x * tile_px;
-            screen_y = tile_y * tile_px + MAP_Y_OFFSET;
-
-            if (game->overlay_flags & OVERLAY_POLLUTION) {
-                unsigned char poll = game->map[map_y][map_x].pollution;
-                if (poll > 0)
-                    draw_overlay_tile(screen_x, screen_y, tile_px,
-                                      poll, COLOR_BROWN);
-            }
-            if (game->overlay_flags & OVERLAY_CRIME) {
-                unsigned char crime = game->map[map_y][map_x].crime;
-                if (crime > 0)
-                    draw_overlay_tile(screen_x, screen_y, tile_px,
-                                      crime, COLOR_RED);
-            }
-            if (game->overlay_flags & OVERLAY_POWER) {
-                unsigned char t = game->map[map_y][map_x].type;
-                if (t != TILE_GRASS && t != TILE_ROAD && t != TILE_RAIL &&
-                    t != TILE_WATER && t != TILE_PARK && t != TILE_WOODS &&
-                    t != TILE_RIVER && t != TILE_DIRT) {
-                    if (game->map[map_y][map_x].power)
-                        draw_overlay_tile(screen_x, screen_y, tile_px,
-                                          64, COLOR_LIGHT_GREEN);
-                    else
-                        draw_overlay_tile(screen_x, screen_y, tile_px,
-                                          192, COLOR_LIGHT_RED);
-                }
+        int px = TILE_SIZE >> game->zoom_level;
+        int tiles_x, tiles_y, x, y, i, j;
+        get_view_size(game->zoom_level, &tiles_x, &tiles_y);
+        for (y = y0; y < y0 + size; y++) {
+            for (x = x0; x < x0 + size; x++) {
+                unsigned char c0, c1;
+                if (x < 0 || y < 0 || x >= tiles_x || y >= tiles_y) continue;
+                zoom_colors(&game->map[y + game->scroll_y][x + game->scroll_x],
+                            game->overlay_flags, &c0, &c1);
+                draw_filled_rect(x * px, MAP_Y_OFFSET + y * px, px, px, c1);
+                if (c0 == c1) continue;
+                for (j = 0; j < px; j++)
+                    for (i = 0; i < px; i++)
+                        if (((x * px + i + y * px + j) & 1) == 0)
+                            draw_filled_rect(x * px + i, MAP_Y_OFFSET + y * px + j, 1, 1, c0);
             }
         }
     }
@@ -1301,104 +957,62 @@ int get_tool_size(unsigned char tool) {
     return 1;
 }
 
-/*
- * Clipped drawing helpers: restrict to the play area
- * (y from MAP_Y_OFFSET to MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE).
- */
+/* Filled rectangle clipped to the map area */
 static void draw_filled_rect_play(int x, int y, int w, int h,
                                    unsigned char color) {
-    int play_top = MAP_Y_OFFSET;
     int play_bot = MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE;
-    if (y < play_top) { h -= (play_top - y); y = play_top; }
+    if (y < MAP_Y_OFFSET) { h -= MAP_Y_OFFSET - y; y = MAP_Y_OFFSET; }
     if (y + h > play_bot) h = play_bot - y;
-    if (h <= 0 || w <= 0) return;
     draw_filled_rect(x, y, w, h, color);
 }
 
-static void draw_rect_play(int x, int y, int w, int h, unsigned char color) {
-    int play_top = MAP_Y_OFFSET;
-    int play_bot = MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE;
-    int i;
-    int x2 = x + w - 1;
-    int y2 = y + h - 1;
-    int yt = (y < play_top) ? play_top : y;
-    int yb = (y2 >= play_bot) ? play_bot - 1 : y2;
-
-    /* Top edge */
-    if (y >= play_top && y < play_bot)
-        for (i = x; i <= x2; i++) set_pixel(i, y, color);
-    /* Bottom edge */
-    if (y2 >= play_top && y2 < play_bot)
-        for (i = x; i <= x2; i++) set_pixel(i, y2, color);
-    /* Left edge */
-    for (i = yt; i <= yb; i++) set_pixel(x, i, color);
-    /* Right edge */
-    for (i = yt; i <= yb; i++) set_pixel(x2, i, color);
-}
-
 void draw_cursor(GameState* game) {
-    int screen_x, screen_y;
-    int tile_px, vtx, vty, corner;
-    int size, half, ox, oy, total_px;
+    int px = TILE_SIZE >> game->zoom_level;
+    int size = get_tool_size(game->current_tool);
+    int tiles_x, tiles_y, x, y, w, t;
 
-    tile_px = 16 >> game->zoom_level;
-    vtx = 640 / tile_px;
-    vty = (VIEW_TILES_Y * TILE_SIZE) / tile_px;
-    if (vtx > MAP_WIDTH) vtx = MAP_WIDTH;
-    if (vty > MAP_HEIGHT) vty = MAP_HEIGHT;
-
-    if (game->cursor_x < game->scroll_x || game->cursor_x >= game->scroll_x + vtx ||
-        game->cursor_y < game->scroll_y || game->cursor_y >= game->scroll_y + vty)
+    get_view_size(game->zoom_level, &tiles_x, &tiles_y);
+    if (game->cursor_x < game->scroll_x || game->cursor_x >= game->scroll_x + tiles_x ||
+        game->cursor_y < game->scroll_y || game->cursor_y >= game->scroll_y + tiles_y)
         return;
 
-    screen_x = (game->cursor_x - game->scroll_x) * tile_px;
-    screen_y = (game->cursor_y - game->scroll_y) * tile_px + MAP_Y_OFFSET;
+    /* Top-left of the footprint; larger tools are centred on the cursor */
+    x = game->cursor_x - game->scroll_x - size / 2;
+    y = game->cursor_y - game->scroll_y - size / 2;
+    if (game->zoom_level == 0)
+        invalidate_cells(x, y, x + size - 1, y + size - 1);
+    x *= px;
+    y = y * px + MAP_Y_OFFSET;
+    w = size * px;
 
-    size = get_tool_size(game->current_tool);
-    half = size / 2;  /* 0 for 1x1, 1 for 3x3 */
-    total_px = size * tile_px;
-
-    /* Offset to top-left of footprint (3x3 is centered on cursor) */
-    ox = screen_x - half * tile_px;
-    oy = screen_y - half * tile_px;
-
-    if (game->zoom_level == 0) {
-        if (size > 1) {
-            /* Draw outline rectangle around the full footprint, clipped */
-            draw_rect_play(ox, oy, total_px, total_px, COLOR_WHITE);
-            draw_rect_play(ox + 1, oy + 1, total_px - 2, total_px - 2, COLOR_WHITE);
-        } else {
-            /* 1x1 cursor: 4px white corners */
-            draw_filled_rect_play(screen_x, screen_y, 4, 4, COLOR_WHITE);
-            draw_filled_rect_play(screen_x + 12, screen_y, 4, 4, COLOR_WHITE);
-            draw_filled_rect_play(screen_x, screen_y + 12, 4, 4, COLOR_WHITE);
-            draw_filled_rect_play(screen_x + 12, screen_y + 12, 4, 4, COLOR_WHITE);
-        }
-    } else if (tile_px >= 4) {
-        /* Zoomed: scaled corners on full footprint */
-        corner = tile_px / 4;
-        if (corner < 1) corner = 1;
-        draw_filled_rect_play(ox, oy, corner, corner, COLOR_WHITE);
-        draw_filled_rect_play(ox + total_px - corner, oy, corner, corner, COLOR_WHITE);
-        draw_filled_rect_play(ox, oy + total_px - corner, corner, corner, COLOR_WHITE);
-        draw_filled_rect_play(ox + total_px - corner, oy + total_px - corner, corner, corner, COLOR_WHITE);
+    if (px < 4) {
+        /* Tiny tiles: solid block */
+        draw_filled_rect_play(x, y, w, w, COLOR_WHITE);
+    } else if (game->zoom_level == 0 && size > 1) {
+        /* 2-pixel outline around the footprint */
+        draw_filled_rect_play(x, y, w, 2, COLOR_WHITE);
+        draw_filled_rect_play(x, y + w - 2, w, 2, COLOR_WHITE);
+        draw_filled_rect_play(x, y, 2, w, COLOR_WHITE);
+        draw_filled_rect_play(x + w - 2, y, 2, w, COLOR_WHITE);
     } else {
-        /* Tiny tiles: solid white block covering footprint */
-        draw_filled_rect_play(ox, oy, total_px, total_px, COLOR_WHITE);
+        /* Corner blocks */
+        t = px / 4;
+        draw_filled_rect_play(x, y, t, t, COLOR_WHITE);
+        draw_filled_rect_play(x + w - t, y, t, t, COLOR_WHITE);
+        draw_filled_rect_play(x, y + w - t, t, t, COLOR_WHITE);
+        draw_filled_rect_play(x + w - t, y + w - t, t, t, COLOR_WHITE);
     }
 }
 
 void draw_query_popup(GameState* game) {
     /* Draw a centered popup with tile info for the tile under cursor */
     int px = 140, py = 80, pw = 360, ph = 180;
+    ZoneEval ev;
     unsigned short cx = game->cursor_x, cy = game->cursor_y;
     Tile *t = &game->map[cy][cx];
     char buf[64];
     int line_y = py + 12;
-    int pop_count = 0;
-    int r, c;
-    unsigned short ax, ay;
-    int is_zone = 0;
+    int is_zone = IS_ZONE(t->type);
 
     draw_filled_rect(px, py, pw, ph, COLOR_BLUE);
     draw_rect(px, py, pw, ph, COLOR_WHITE);
@@ -1414,41 +1028,23 @@ void draw_query_popup(GameState* game) {
     draw_text(px + 10, line_y, buf, COLOR_YELLOW);
     line_y += 14;
 
-    /* For 3x3 zones, find anchor and count population */
-    if (t->type == TILE_RESIDENTIAL || t->type == TILE_COMMERCIAL ||
-        t->type == TILE_INDUSTRIAL || t->type == TILE_POWER_PLANT ||
-        t->type == TILE_POLICE || t->type == TILE_FIRE ||
-        t->type == TILE_HOSPITAL) {
-        unsigned char dev = t->development;
-        ax = cx - (dev % 3);
-        ay = cy - (dev / 3);
-        is_zone = 1;
-        if (ay + 2 < MAP_HEIGHT && ax + 2 < MAP_WIDTH) {
-            for (r = 0; r < 3; r++)
-                for (c = 0; c < 3; c++)
-                    if (game->map[ay + r][ax + c].population)
-                        pop_count++;
-        }
-    }
+    if (is_zone)
+        evaluate_zone(game, cx - t->development % 3, cy - t->development / 3, &ev);
 
     /* Density */
-    if (is_zone && (t->type == TILE_RESIDENTIAL || t->type == TILE_COMMERCIAL ||
-                    t->type == TILE_INDUSTRIAL)) {
+    if (is_zone) {
         static const char *den_names[] = { "Low", "Medium", "High" };
         unsigned char d = t->density < 3 ? t->density : 0;
         sprintf(buf, "Density: %s", den_names[d]);
         draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
         line_y += 14;
 
-        sprintf(buf, "Zone pop: %d/9 tiles", pop_count);
+        sprintf(buf, "Zone pop: %d/9 tiles", ev.pop_count);
         draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
         line_y += 14;
 
         if (t->type == TILE_RESIDENTIAL) {
-            unsigned int zone_pop;
-            if (pop_count == 9) zone_pop = 1000;
-            else zone_pop = (unsigned int)pop_count * 111;
-            sprintf(buf, "Residents: ~%u", zone_pop);
+            sprintf(buf, "Residents: ~%u", ZONE_RESIDENTS(ev.pop_count));
             draw_text(px + 10, line_y, buf, COLOR_LIGHT_GREEN);
             line_y += 14;
         }
@@ -1468,26 +1064,12 @@ void draw_query_popup(GameState* game) {
     draw_text(px + 10, line_y, buf, COLOR_LIGHT_GRAY);
     line_y += 14;
 
-    /* Road access for zones */
-    if (is_zone && (t->type == TILE_RESIDENTIAL || t->type == TILE_COMMERCIAL ||
-                    t->type == TILE_INDUSTRIAL)) {
-        /* Check road access from anchor */
-        int has_road = 0;
-        for (r = -1; r <= 3 && !has_road; r++) {
-            for (c = -1; c <= 3 && !has_road; c++) {
-                int ny, nx;
-                if (r >= 0 && r <= 2 && c >= 0 && c <= 2) continue;
-                ny = (int)ay + r; nx = (int)ax + c;
-                if (ny >= 0 && ny < MAP_HEIGHT && nx >= 0 && nx < MAP_WIDTH)
-                    if (game->map[ny][nx].type == TILE_ROAD) has_road = 1;
-            }
-        }
-        sprintf(buf, "Road access: %s", has_road ? "Yes" : "No");
-        draw_text(px + 10, line_y, buf, has_road ? COLOR_LIGHT_GREEN : COLOR_LIGHT_RED);
-        line_y += 14;
+    if (is_zone) {
+        sprintf(buf, "Road access: %s", ev.has_road ? "Yes" : "No");
+        draw_text(px + 10, line_y, buf, ev.has_road ? COLOR_LIGHT_GREEN : COLOR_LIGHT_RED);
     }
 
-    draw_text(px + 10, py + ph - 18, "SPACE/ENTER/ESC to close", COLOR_DARK_GRAY);
+    draw_text(px + 10, py + ph - 18, "SPACE/ENTER/ESC to close", COLOR_LIGHT_GRAY);
 }
 
 void draw_debug_query(GameState* game) {
@@ -1496,65 +1078,14 @@ void draw_debug_query(GameState* game) {
      * and, when the cursor is on a zone, per-tile zscore breakdown.
      * Line spacing: 16px between data lines, 18px for section headers.
      */
-    static const int tax_tbl[] = {
-        200,150,120,100,80,50,30,0,-10,-40,-100,
-        -150,-200,-250,-300,-350,-400,-450,-500,-550,-600
-    };
-    static const int diff_ind_x10[] = { 12, 11, 10 };
-
     int y;
     char buf[80];
     unsigned short cx = game->cursor_x, cy = game->cursor_y;
     Tile *t = &game->map[cy][cx];
+    unsigned int norm_r = game->r_pop, cp = game->c_pop, ip = game->i_pop;
+    Valves v;
 
-    long norm_r = (long)game->r_pop;
-    long cp = (long)game->c_pop;
-    long ip = (long)game->i_pop;
-    long total_jobs = cp + ip;
-    long employ_x100, migr_x100, births_x100, proj_r_x100;
-    long labor_x100, proj_c_x100, proj_i_x100;
-    long res_ratio, com_ratio, ind_ratio;
-    int tax_idx, tax_bonus;
-    int res_target, com_target, ind_target;
-
-    /* Recompute valve internals (mirrors update_game) */
-    if (norm_r > 0)
-        employ_x100 = total_jobs * 100 / norm_r;
-    else
-        employ_x100 = 100;
-    migr_x100 = norm_r * (employ_x100 - 100) / 100;
-    births_x100 = norm_r * 2;
-    proj_r_x100 = norm_r * 100 + migr_x100 * 100 + births_x100;
-
-    if (total_jobs > 0)
-        labor_x100 = norm_r * 100 / total_jobs;
-    else
-        labor_x100 = 100;
-    if (labor_x100 > 130) labor_x100 = 130;
-    if (labor_x100 < 0) labor_x100 = 0;
-
-    proj_c_x100 = norm_r * 100 / 3;
-    if (labor_x100 < 100)
-        proj_c_x100 = proj_c_x100 * labor_x100 / 100;
-
-    proj_i_x100 = ip * labor_x100 * diff_ind_x10[game->difficulty < 3 ? game->difficulty : 1] / 1000;
-    if (proj_i_x100 < 500) proj_i_x100 = 500;
-
-    if (norm_r > 0) res_ratio = proj_r_x100 / norm_r; else res_ratio = 130;
-    if (res_ratio > 200) res_ratio = 200;
-    if (cp > 0) com_ratio = proj_c_x100 / cp; else com_ratio = proj_c_x100;
-    if (com_ratio > 200) com_ratio = 200;
-    if (ip > 0) ind_ratio = proj_i_x100 / ip; else ind_ratio = proj_i_x100;
-    if (ind_ratio > 200) ind_ratio = 200;
-
-    tax_idx = (int)game->city_tax + (int)game->difficulty;
-    if (tax_idx > 20) tax_idx = 20;
-    if (tax_idx < 0) tax_idx = 0;
-    tax_bonus = tax_tbl[tax_idx];
-
-    res_target = (int)((res_ratio - 100) * 6) + tax_bonus;
-    com_target = (int)((com_ratio - 100) * 6) + tax_bonus;
-    ind_target = (int)((ind_ratio - 100) * 6) + tax_bonus;
+    compute_valves(game, &v);
 
     /* --- Draw --- */
     clear_screen(COLOR_BLACK);
@@ -1569,27 +1100,27 @@ void draw_debug_query(GameState* game) {
     draw_text(4, y, "--- CITY OVERVIEW ---", COLOR_WHITE);
     y += 16;
 
-    sprintf(buf, "Residents:%u  Commercial:%u  Industrial:%u  Jobs:%ld",
-            game->r_pop, game->c_pop, game->i_pop, total_jobs);
+    sprintf(buf, "Residents:%u  Commercial:%u  Industrial:%u  Jobs:%u",
+            game->r_pop, game->c_pop, game->i_pop, cp + ip);
     draw_text(4, y, buf, COLOR_LIGHT_GRAY);
     y += 16;
 
-    sprintf(buf, "Employment:%ld%%  Tax bonus:%+d", employ_x100, tax_bonus);
+    sprintf(buf, "Employment:%ld%%  Tax bonus:%+d", v.employment, v.tax_bonus);
     draw_text(4, y, buf, COLOR_LIGHT_GRAY);
     y += 18;
 
     /* Residential analysis */
     sprintf(buf, "R: demand=%+d  (target=%+d  ratio=%ld%%)",
-            game->rci_demand[0], res_target, res_ratio);
+            game->rci_demand[0], v.target[0], v.ratio[0]);
     draw_text(4, y, buf, game->rci_demand[0] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (norm_r == 0) {
         draw_text(20, y, "No residents yet, bootstrap giving free demand", COLOR_YELLOW);
-    } else if (employ_x100 < 80) {
+    } else if (v.employment < 80) {
         draw_text(20, y, "Not enough jobs! Build more C/I zones", COLOR_LIGHT_RED);
-    } else if (tax_bonus < -50) {
+    } else if (v.tax_bonus < -50) {
         draw_text(20, y, "Taxes too high, discouraging residents", COLOR_LIGHT_RED);
-    } else if (res_ratio < 100) {
+    } else if (v.ratio[0] < 100) {
         draw_text(20, y, "Too many homes for current job market", COLOR_BROWN);
     } else {
         draw_text(20, y, "Healthy: residents want to move in", COLOR_GREEN);
@@ -1598,16 +1129,16 @@ void draw_debug_query(GameState* game) {
 
     /* Commercial analysis */
     sprintf(buf, "C: demand=%+d  (target=%+d  ratio=%ld%%)",
-            game->rci_demand[1], com_target, com_ratio);
+            game->rci_demand[1], v.target[1], v.ratio[1]);
     draw_text(4, y, buf, game->rci_demand[1] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (cp == 0 && norm_r > 0) {
         draw_text(20, y, "No shops yet, bootstrap giving free demand", COLOR_YELLOW);
     } else if (norm_r == 0) {
         draw_text(20, y, "No residents = no shoppers", COLOR_LIGHT_RED);
-    } else if (com_ratio < 100) {
+    } else if (v.ratio[1] < 100) {
         draw_text(20, y, "Too many shops for the population", COLOR_LIGHT_RED);
-    } else if (tax_bonus < -50) {
+    } else if (v.tax_bonus < -50) {
         draw_text(20, y, "Taxes too high, hurting business", COLOR_LIGHT_RED);
     } else {
         draw_text(20, y, "Healthy: shoppers want more stores", COLOR_GREEN);
@@ -1616,16 +1147,16 @@ void draw_debug_query(GameState* game) {
 
     /* Industrial analysis */
     sprintf(buf, "I: demand=%+d  (target=%+d  ratio=%ld%%)",
-            game->rci_demand[2], ind_target, ind_ratio);
+            game->rci_demand[2], v.target[2], v.ratio[2]);
     draw_text(4, y, buf, game->rci_demand[2] >= 0 ? COLOR_GREEN : COLOR_LIGHT_RED);
     y += 16;
     if (ip == 0 && norm_r > 0) {
         draw_text(20, y, "No industry yet, bootstrap giving free demand", COLOR_YELLOW);
-    } else if (labor_x100 < 50) {
+    } else if (v.labor < 50) {
         draw_text(20, y, "Not enough workers! Build more R zones", COLOR_LIGHT_RED);
-    } else if (ind_ratio < 100) {
+    } else if (v.ratio[2] < 100) {
         draw_text(20, y, "Too many factories for the workforce", COLOR_LIGHT_RED);
-    } else if (tax_bonus < -50) {
+    } else if (v.tax_bonus < -50) {
         draw_text(20, y, "Taxes too high, driving factories away", COLOR_LIGHT_RED);
     } else {
         draw_text(20, y, "Healthy: industry wants to expand", COLOR_GREEN);
@@ -1638,91 +1169,40 @@ void draw_debug_query(GameState* game) {
 
     if (t->type == TILE_RESIDENTIAL || t->type == TILE_COMMERCIAL ||
         t->type == TILE_INDUSTRIAL) {
-        unsigned char dev = t->development;
-        unsigned short ax = cx - (dev % 3);
-        unsigned short ay = cy - (dev / 3);
+        unsigned short ax = cx - (t->development % 3);
+        unsigned short ay = cy - (t->development / 3);
         Tile *anchor = &game->map[ay][ax];
-        int pop_count = 0, r, c;
-        int has_road, local_eval, zscore, valve_idx;
-        int grow_chance, decay_chance;
+        ZoneEval ev;
 
+        evaluate_zone(game, ax, ay, &ev);
         draw_text(4, y, "--- THIS ZONE ---", COLOR_WHITE);
         y += 16;
 
-        /* Count pop */
-        if (ay + 2 < MAP_HEIGHT && ax + 2 < MAP_WIDTH)
-            for (r = 0; r < 3; r++)
-                for (c = 0; c < 3; c++)
-                    if (game->map[ay+r][ax+c].population) pop_count++;
-
         sprintf(buf, "Pop: %d/9   Density: %u   Power: %s",
-                pop_count, anchor->density,
+                ev.pop_count, anchor->density,
                 anchor->power ? "Yes" : "NO");
         draw_text(4, y, buf, COLOR_LIGHT_GRAY);
         y += 16;
 
-        /* Road access */
-        has_road = 0;
-        for (r = -1; r <= 3 && !has_road; r++)
-            for (c = -1; c <= 3 && !has_road; c++) {
-                int ny, nx;
-                if (r >= 0 && r <= 2 && c >= 0 && c <= 2) continue;
-                ny = (int)ay + r; nx = (int)ax + c;
-                if (ny >= 0 && ny < MAP_HEIGHT && nx >= 0 && nx < MAP_WIDTH)
-                    if (game->map[ny][nx].type == TILE_ROAD) has_road = 1;
-            }
-
-        /* Compute local_eval (mirrors update_game exactly) */
-        if (t->type == TILE_RESIDENTIAL) {
-            int lv = 150 + (int)anchor->density * 30;
-            int pv = lv - (int)anchor->pollution;
-            if (pv < 0) pv = 0;
-            pv = pv * 32;
-            if (pv > 6000) pv = 6000;
-            local_eval = pv - 3000;
-            if (!has_road) local_eval = -3000;
-            valve_idx = 0;
-        } else if (t->type == TILE_COMMERCIAL) {
-            local_eval = 1500 - (int)anchor->pollution * 12;
-            if (!has_road) local_eval = -3000;
-            valve_idx = 1;
-        } else {
-            local_eval = 0;
-            if (!has_road) local_eval = -1000;
-            valve_idx = 2;
-        }
-
-        zscore = game->rci_demand[valve_idx] + local_eval;
-        if (!anchor->power) zscore = -500;
-        if (t->type == TILE_RESIDENTIAL &&
-            anchor->pollution > 128 && zscore > 0)
-            zscore = 0;
-
         sprintf(buf, "Score: %+d  (demand %+d + local %+d)",
-                zscore, game->rci_demand[valve_idx], local_eval);
+                ev.score, ev.demand, ev.local);
         draw_text(4, y, buf, COLOR_LIGHT_CYAN);
         y += 16;
 
-        /* Growth/decay verdict */
         if (!anchor->power) {
             draw_text(4, y, "NO POWER - zone cannot grow", COLOR_LIGHT_RED);
-        } else if (!has_road) {
+        } else if (!ev.has_road) {
             draw_text(4, y, "NO ROAD ACCESS - zone cannot grow", COLOR_LIGHT_RED);
-        } else if (pop_count >= 9) {
-            draw_text(4, y, "FULL - zone at maximum population", COLOR_GREEN);
-        } else if (zscore >= 0) {
-            grow_chance = 5 + zscore / 150;
-            if (grow_chance > 60) grow_chance = 60;
-            sprintf(buf, "GROWING: %d%% chance each tick", grow_chance);
+        } else if (ev.grow_chance) {
+            sprintf(buf, "GROWING: %d%% chance each check", ev.grow_chance);
             draw_text(4, y, buf, COLOR_GREEN);
-        } else if (zscore > -500) {
-            /* Negative score but not severe: slow growth still possible */
-            draw_text(4, y, "SLOW GROWTH: 2% chance each tick (low demand)", COLOR_BROWN);
-        } else if (pop_count > 0) {
-            decay_chance = 1 + (-zscore - 100) / 300;
-            if (decay_chance > 30) decay_chance = 30;
-            sprintf(buf, "LOSING POP: %d%% chance each tick", decay_chance);
+        } else if (ev.decay_chance) {
+            sprintf(buf, "LOSING POP: %d%% chance each check", ev.decay_chance);
             draw_text(4, y, buf, COLOR_LIGHT_RED);
+        } else if (ev.pop_count >= 9) {
+            draw_text(4, y, "FULL - zone at maximum population", COLOR_GREEN);
+        } else {
+            draw_text(4, y, "STAGNANT - demand is too low to grow", COLOR_BROWN);
         }
         y += 16;
 
@@ -1750,8 +1230,8 @@ void draw_debug_query(GameState* game) {
         draw_text(4, y, buf, COLOR_LIGHT_GRAY);
     }
 
-    draw_filled_rect(0, 338, 640, 1, COLOR_DARK_GRAY);
-    draw_text(4, 342, "SPACE/ENTER/ESC to close", COLOR_DARK_GRAY);
+    draw_filled_rect(0, 332, 640, 1, COLOR_DARK_GRAY);
+    draw_text(4, 335, "SPACE/ENTER/ESC to close", COLOR_LIGHT_GRAY);
 }
 
 void draw_help_screen(void) {
@@ -1809,23 +1289,27 @@ void draw_help_screen(void) {
     y += 20;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_LIGHT_CYAN);
-    draw_text(358, y, "Water Pump  $2000", COLOR_WHITE);
+    draw_text(358, y, "W - Water Pump  $2000", COLOR_WHITE);
     y += 20;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_CYAN);
-    draw_text(358, y, "Police      $500", COLOR_WHITE);
+    draw_text(358, y, "F - Police      $500", COLOR_WHITE);
     y += 20;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_RED);
-    draw_text(358, y, "Fire Stn    $500", COLOR_WHITE);
+    draw_text(358, y, "E - Fire Stn    $500", COLOR_WHITE);
     y += 20;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_WHITE);
-    draw_text(358, y, "Hospital    $1000", COLOR_LIGHT_GRAY);
+    draw_text(358, y, "O - Hospital    $1000", COLOR_LIGHT_GRAY);
     y += 20;
 
     draw_filled_rect(340, y + 2, 12, 12, COLOR_MAGENTA);
-    draw_text(358, y, "School      $800", COLOR_WHITE);
+    draw_text(358, y, "S - School      $800", COLOR_WHITE);
+    y += 20;
+
+    draw_filled_rect(340, y + 2, 12, 12, COLOR_LIGHT_GRAY);
+    draw_text(358, y, "A - Airport     $10000", COLOR_WHITE);
 
     /* Controls */
     y = 195;
@@ -1844,13 +1328,17 @@ void draw_help_screen(void) {
     draw_text(20, y, "ESC - Menu / Back", COLOR_WHITE);
     y += 18;
     draw_text(20, y, "Ctrl+Q - Quit", COLOR_WHITE);
+    draw_text(340, 215, "+/-  - Zoom", COLOR_WHITE);
+    draw_text(340, 233, "?    - Query a tile", COLOR_WHITE);
+    draw_text(340, 251, "R/C/I again - Density", COLOR_WHITE);
+    draw_text(340, 269, "F5   - City budget", COLOR_WHITE);
 
     /* Bottom prompt */
     draw_text(160, 330, "Press ESC or F1 to return", COLOR_YELLOW);
 }
 
 void draw_about_screen(GameState* game) {
-    unsigned long total_secs = game->play_ticks / 20;  /* 50ms per tick = 20 ticks/sec */
+    unsigned long total_secs = game->play_ticks * 10 / 182;  /* 18.2 BIOS ticks/sec */
     unsigned int hours = (unsigned int)(total_secs / 3600);
     unsigned int minutes = (unsigned int)((total_secs % 3600) / 60);
     static const char *diff_names[] = { "Easy", "Medium", "Hard" };
@@ -1875,74 +1363,66 @@ void draw_about_screen(GameState* game) {
     draw_text(180, 310, "Press any key to return", COLOR_LIGHT_GREEN);
 }
 
-void draw_budget_screen(GameState* game) {
+/* selected: 0=tax rate, 1-4=department */
+void draw_budget_screen(GameState* game, int selected) {
+    static const char *dept_names[] = { "Police", "Fire", "Health", "Education" };
+    const unsigned char *funding[4];
     char buf[64];
-    int y;
+    int y, i;
+
+    funding[0] = &game->fund_police;
+    funding[1] = &game->fund_fire;
+    funding[2] = &game->fund_health;
+    funding[3] = &game->fund_education;
 
     clear_screen(COLOR_BLUE);
+    draw_text(250, 10, "CITY BUDGET", COLOR_YELLOW);
 
-    draw_text(230, 10, "CITY BUDGET", COLOR_YELLOW);
-
-    /* Current funds and population */
     sprintf(buf, "Funds: $%ld", game->funds);
     draw_text(40, 38, buf, COLOR_WHITE);
-    sprintf(buf, "Population: %u", (unsigned)game->population);
+    sprintf(buf, "Population: %u", game->population);
     draw_text(350, 38, buf, COLOR_LIGHT_CYAN);
 
-    /* Tax rate */
     y = 64;
-    draw_filled_rect(38, y - 2, 564, 20, COLOR_BLACK);
-    sprintf(buf, "Tax Rate: %u%%", (unsigned)game->city_tax);
-    draw_text(40, y, buf, COLOR_LIGHT_GREEN);
-    draw_text(300, y, "+/- to adjust", COLOR_LIGHT_GRAY);
-
-    /* Last year's revenue & costs (if available) */
-    y = 92;
-    draw_text(40, y, "Last Year:", COLOR_YELLOW);
-    y += 18;
-    sprintf(buf, "  Tax Revenue:    $%ld", game->year_revenue);
-    draw_text(40, y, buf, COLOR_LIGHT_GREEN);
-    y += 16;
-    sprintf(buf, "  Road Maint:    -$%ld", game->year_road_cost);
-    draw_text(40, y, buf, COLOR_LIGHT_RED);
-
-    /* Department funding */
-    y += 24;
-    draw_text(40, y, "Department Funding:", COLOR_YELLOW);
-    draw_text(360, y, "1-4 select, +/- adj", COLOR_LIGHT_GRAY);
-    y += 18;
-
-    sprintf(buf, "  1. Police:     %3u%%  -$%ld",
-            (unsigned)game->fund_police, game->year_police_cost);
+    draw_filled_rect(38, y - 3, 564, 20, selected == 0 ? COLOR_CYAN : COLOR_BLACK);
+    sprintf(buf, "T. Tax Rate: %u%%", (unsigned)game->city_tax);
     draw_text(40, y, buf, COLOR_WHITE);
-    y += 16;
 
-    sprintf(buf, "  2. Fire:       %3u%%  -$%ld",
-            (unsigned)game->fund_fire, game->year_fire_cost);
-    draw_text(40, y, buf, COLOR_WHITE);
-    y += 16;
-
-    sprintf(buf, "  3. Health:     %3u%%  -$%ld",
-            (unsigned)game->fund_health, game->year_health_cost);
-    draw_text(40, y, buf, COLOR_WHITE);
-    y += 16;
-
-    sprintf(buf, "  4. Education:  %3u%%  -$%ld",
-            (unsigned)game->fund_education, game->year_education_cost);
-    draw_text(40, y, buf, COLOR_WHITE);
+    y = 96;
+    draw_text(280, y, "Funding", COLOR_YELLOW);
+    draw_text(388, y, "This Yr", COLOR_YELLOW);
+    draw_text(508, y, "Last Yr", COLOR_YELLOW);
     y += 20;
 
-    /* Net */
-    {
-        long total_cost = game->year_road_cost + game->year_police_cost +
-                          game->year_fire_cost + game->year_health_cost +
-                          game->year_education_cost;
-        long net = game->year_revenue - total_cost;
-        sprintf(buf, "  Net:           $%ld", net);
-        draw_text(40, y, buf, net >= 0 ? COLOR_LIGHT_GREEN : COLOR_LIGHT_RED);
+    draw_text(40, y, "   Tax Revenue", COLOR_LIGHT_GREEN);
+    draw_number(388, y, game->this_year[ACC_TAX], COLOR_LIGHT_GREEN);
+    draw_number(508, y, game->last_year[ACC_TAX], COLOR_LIGHT_GREEN);
+    y += 20;
+
+    for (i = 0; i < 4; i++) {
+        if (selected == i + 1)
+            draw_filled_rect(38, y - 3, 564, 20, COLOR_CYAN);
+        sprintf(buf, "%d. %s", i + 1, dept_names[i]);
+        draw_text(40, y, buf, COLOR_WHITE);
+        sprintf(buf, "%3u%%", (unsigned)*funding[i]);
+        draw_text(292, y, buf, COLOR_WHITE);
+        draw_number(388, y, -game->this_year[ACC_POLICE + i], COLOR_WHITE);
+        draw_number(508, y, -game->last_year[ACC_POLICE + i], COLOR_WHITE);
+        y += 20;
     }
 
-    draw_text(120, 326, "ESC/Enter=close  T=tax  1-4=dept  +/-=adjust",
+    draw_text(40, y, "   Road Maint.", COLOR_WHITE);
+    draw_number(388, y, -game->this_year[ACC_ROADS], COLOR_WHITE);
+    draw_number(508, y, -game->last_year[ACC_ROADS], COLOR_WHITE);
+    y += 22;
+
+    draw_filled_rect(40, y - 3, 560, 1, COLOR_LIGHT_GRAY);
+    draw_text(40, y + 2, "   Net", COLOR_YELLOW);
+    draw_number(388, y + 2, accounts_net(game->this_year), COLOR_YELLOW);
+    draw_number(508, y + 2, accounts_net(game->last_year), COLOR_YELLOW);
+
+    draw_text(40, 280, "Less funding means less effect.", COLOR_LIGHT_GRAY);
+    draw_text(40, 326, "ESC/Enter=close  T=tax  1-4=dept  +/-=adjust",
               COLOR_LIGHT_GRAY);
 }
 
@@ -1950,27 +1430,13 @@ void draw_newspaper(GameState* game) {
     char buf[64];
     char datebuf[20];
     int y;
-    unsigned int cur_year;
+    const long *acc;
     long net;
 
-    /* Compute current year from game_day */
-    {
-        unsigned int yr = 1900;
-        unsigned int dl = game->game_day;
-        int lp, yd;
-        while (1) {
-            lp = (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0));
-            yd = 365 + lp;
-            if (dl < (unsigned int)yd) break;
-            dl -= yd;
-            yr++;
-        }
-        cur_year = yr;
-    }
-
-    net = game->year_revenue - game->year_road_cost -
-          game->year_police_cost - game->year_fire_cost -
-          game->year_health_cost - game->year_education_cost;
+    /* The first issue of a year sums up the one that just ended */
+    acc = game->game_day - game->last_year_day < 28 && game->last_year_day
+          ? game->last_year : game->this_year;
+    net = accounts_net(acc);
 
     clear_screen(COLOR_WHITE);
 
@@ -2015,10 +1481,7 @@ void draw_newspaper(GameState* game) {
     y += 18;
 
     sprintf(buf, "Tax revenue: $%ld  Expenses: $%ld",
-            game->year_revenue,
-            game->year_road_cost + game->year_police_cost +
-            game->year_fire_cost + game->year_health_cost +
-            game->year_education_cost);
+            acc[ACC_TAX], acc[ACC_TAX] - net);
     draw_text(40, y, buf, COLOR_DARK_GRAY);
     y += 22;
 
@@ -2129,14 +1592,13 @@ void draw_file_browser(GameState* game) {
     draw_text(260, 8, title, COLOR_WHITE);
 
     /* Column headers */
-    draw_text(60, 30, "Slot  Filename     City Name", COLOR_LIGHT_CYAN);
-    draw_filled_rect(50, 42, 540, 1, COLOR_LIGHT_CYAN);
+    draw_text(60, 28, "Slot Filename     City Name", COLOR_LIGHT_CYAN);
+    draw_filled_rect(50, 45, 540, 1, COLOR_LIGHT_CYAN);
 
     /* List 20 slots, 10 visible at a time with scrolling */
     for (i = 0; i < 19; i++) {
         unsigned char fg;
-        y = 48 + i * 14;
-        if (y > 326) break;  /* don't overflow screen */
+        y = 48 + i * 15;
 
         if (i == game->save_slot) {
             draw_filled_rect(50, y - 1, 540, 14, COLOR_CYAN);
@@ -2161,14 +1623,14 @@ void draw_file_browser(GameState* game) {
     }
 
     /* Instructions */
-    draw_filled_rect(50, 336, 540, 1, COLOR_LIGHT_CYAN);
+    draw_filled_rect(50, 332, 540, 1, COLOR_LIGHT_CYAN);
     if (game->save_naming) {
-        draw_text(60, 340, "Type name, ENTER to save, ESC to cancel", COLOR_LIGHT_GRAY);
+        draw_text(60, 335, "Type name, ENTER to save, ESC to cancel", COLOR_LIGHT_GRAY);
     } else if (game->save_mode) {
-        draw_text(60, 340, "Up/Down to select, ENTER to load, ESC to cancel",
+        draw_text(60, 335, "Up/Down to select, ENTER to load, ESC to cancel",
                   COLOR_LIGHT_GRAY);
     } else {
-        draw_text(60, 340, "Up/Down to select, ENTER to save, ESC to cancel",
+        draw_text(60, 335, "Up/Down to select, ENTER to save, ESC to cancel",
                   COLOR_LIGHT_GRAY);
     }
 }
@@ -2209,50 +1671,54 @@ void draw_difficulty_screen(void) {
 void draw_ui(GameState* game) {
     /* 2x font: chars are 10x14px, 12px spacing. Bar is y=320-349 (30px). */
     int bar_y = 328;  /* Center 14px text in 30px bar */
-    char buf[20];
+    static unsigned int date_day = 0xFFFFFFFFU;
+    static char date[20];
+    char buf[40];
 
-    /* Separator line — cheap single-row rect, always redrawn */
-    draw_filled_rect(0, 320, SCREEN_WIDTH, 1, COLOR_DARK_GRAY);
-
-    /* Each field uses draw_text_bg with a fixed width, so stale digits
-       are overwritten with background — no blanket clear, no flicker. */
-
-    /* Money: "$50000" — 9 chars max */
-    sprintf(buf, "$%ld", game->funds);
-    draw_text_bg(2, bar_y, buf, 9, COLOR_YELLOW, COLOR_BLACK);
-
-    /* Population — 9 chars max */
-    sprintf(buf, "Pop:%u", (unsigned)game->population);
-    draw_text_bg(120, bar_y, buf, 9, COLOR_WHITE, COLOR_BLACK);
-
-    /* Date + Time — 22 chars max */
-    {
-        char datebuf[20];
-        format_date(game->game_day, datebuf);
-        sprintf(buf, "%s %02u:00", datebuf, game->game_time % 24);
-        draw_text_bg(230, bar_y, buf, 22, COLOR_LIGHT_CYAN, COLOR_BLACK);
+    if (!status_frame_drawn) {
+        int top = MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE;
+        draw_filled_rect(0, top, SCREEN_WIDTH, SCREEN_HEIGHT - top, COLOR_BLACK);
+        draw_filled_rect(0, top, SCREEN_WIDTH, 1, COLOR_DARK_GRAY);
+        status_frame_drawn = 1;
     }
+
+    sprintf(buf, "$%ld", game->funds);
+    draw_field(F_FUNDS, 2, bar_y, buf, 9,
+               game->funds < 0 ? COLOR_LIGHT_RED : COLOR_YELLOW, COLOR_BLACK);
+
+    if (game->population < 100000U)
+        sprintf(buf, "Pop:%u", game->population);
+    else
+        sprintf(buf, "Pop:%uK", game->population / 1000);
+    draw_field(F_POP, 120, bar_y, buf, 9, COLOR_WHITE, COLOR_BLACK);
+
+    if (game->game_day != date_day) {
+        date_day = game->game_day;
+        format_date(date_day, date);
+    }
+    sprintf(buf, "%s %02u:00", date, game->game_time % 24);
+    draw_field(F_DATE, 230, bar_y, buf, 22, COLOR_LIGHT_CYAN, COLOR_BLACK);
 
     /* Current tool name or zoom indicator — 11 chars max */
     if (game->query_mode) {
-        draw_text_bg(510, bar_y, "Query ?", 11, COLOR_LIGHT_CYAN, COLOR_BLACK);
+        draw_field(F_TOOL, 510, bar_y, "Query ?", 11, COLOR_LIGHT_CYAN, COLOR_BLACK);
     } else if (game->zoom_level > 0) {
         sprintf(buf, "ZOOM %dx", 1 << game->zoom_level);
-        draw_text_bg(510, bar_y, buf, 11, COLOR_LIGHT_MAGENTA, COLOR_BLACK);
+        draw_field(F_TOOL, 510, bar_y, buf, 11, COLOR_LIGHT_MAGENTA, COLOR_BLACK);
     } else if (game->current_tool == TILE_RESIDENTIAL) {
         static const char *rsuf[] = { " Low", " Med", " Hi" };
         sprintf(buf, "Res%s", rsuf[game->current_density < 3 ? game->current_density : 0]);
-        draw_text_bg(510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
+        draw_field(F_TOOL, 510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
     } else if (game->current_tool == TILE_COMMERCIAL) {
         static const char *csuf[] = { " Light", " Med", " Corp" };
         sprintf(buf, "Com%s", csuf[game->current_density < 3 ? game->current_density : 0]);
-        draw_text_bg(510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
+        draw_field(F_TOOL, 510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
     } else if (game->current_tool == TILE_INDUSTRIAL) {
         static const char *isuf[] = { " Agri", " Med", " Heavy" };
         sprintf(buf, "Ind%s", isuf[game->current_density < 3 ? game->current_density : 0]);
-        draw_text_bg(510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
+        draw_field(F_TOOL, 510, bar_y, buf, 11, COLOR_LIGHT_GREEN, COLOR_BLACK);
     } else {
-        draw_text_bg(510, bar_y, get_tile_name(game->current_tool),
+        draw_field(F_TOOL, 510, bar_y, get_tile_name(game->current_tool),
                      11, COLOR_LIGHT_GREEN, COLOR_BLACK);
     }
 }
@@ -2289,17 +1755,19 @@ static const MenuItem menu_build[] = {
     { "  Medium",        MF_CHILD_I, TILE_INDUSTRIAL  | (1 << 5),   0 },
     { "  Heavy",         MF_CHILD_I, TILE_INDUSTRIAL  | (2 << 5),   0 },
     { "Bulldozer     B", 0, TILE_BULLDOZER, 0 },
-    { "Road            D", 0, TILE_ROAD, 0 },
-    { "Rail            T", 0, TILE_RAIL, 0 },
-    { "Power Line      L", 0, TILE_POWER_LINE, 0 },
-    { "Park            P", 0, TILE_PARK, 0 },
-    { "Power Plant",      0, TILE_POWER_PLANT, 0 },
+    { "Road          D", 0, TILE_ROAD, 0 },
+    { "Rail          T", 0, TILE_RAIL, 0 },
+    { "Power Line    L", 0, TILE_POWER_LINE, 0 },
+    { "Park          P", 0, TILE_PARK, 0 },
+    { "Power Plant   G", 0, TILE_POWER_PLANT, 0 },
     { "Police Dept   F", 0, TILE_POLICE, 0 },
     { "Fire Station  E", 0, TILE_FIRE, 0 },
     { "Hospital      O", 0, TILE_HOSPITAL, 0 },
+    { "School        S", 0, TILE_SCHOOL, 0 },
+    { "Water Pump    W", 0, TILE_WATER_PUMP, 0 },
     { "Airport       A", 0, TILE_AIRPORT, 0 }
 };
-#define MENU_BUILD_COUNT 22
+#define MENU_BUILD_COUNT 24
 
 /* Speed menu — tile_type stores the speed value for action 9 */
 static const MenuItem menu_speed[] = {
@@ -2372,192 +1840,138 @@ signed char menu_next_selectable(int menu_idx, int cur, int dir,
     return (signed char)cur;
 }
 
+static void draw_demand(int id, int x, char label, int demand, unsigned char color) {
+    char buf[16];
+    sprintf(buf, "%c%+d", label, demand);
+    draw_field(id, x, 1, buf, 6, demand > 0 ? color : COLOR_RED, COLOR_LIGHT_GRAY);
+}
+
 void draw_menu_bar(GameState* game) {
-    int i;
-    char buf[8];
-    /* Bar background */
-    draw_filled_rect(0, 0, 640, MENU_BAR_HEIGHT - 1, COLOR_LIGHT_GRAY);
-    /* Separator line at bottom of menu bar */
-    draw_filled_rect(0, MENU_BAR_HEIGHT - 1, 640, 1, COLOR_DARK_GRAY);
+    int i, highlight = game->menu_active ? game->menu_selected + 1 : 0;
 
-    for (i = 0; i < NUM_MENUS; i++) {
-        unsigned char fg, bg;
-        if (game->menu_active && game->menu_selected == i) {
-            fg = COLOR_WHITE;
-            bg = COLOR_BLUE;
-        } else {
-            fg = COLOR_BLACK;
-            bg = COLOR_LIGHT_GRAY;
+    if (menu_bar_drawn == -1) {
+        draw_filled_rect(0, 0, SCREEN_WIDTH, MENU_BAR_HEIGHT - 1, COLOR_LIGHT_GRAY);
+        draw_filled_rect(0, MENU_BAR_HEIGHT - 1, SCREEN_WIDTH, 1, COLOR_DARK_GRAY);
+    }
+    if (menu_bar_drawn != highlight) {
+        for (i = 0; i < NUM_MENUS; i++) {
+            if (menu_bar_drawn != -1 && i + 1 != highlight && i + 1 != menu_bar_drawn)
+                continue;
+            draw_text_bg(menu_label_x[i], 1, menu_labels[i], menu_label_w[i],
+                         i + 1 == highlight ? COLOR_WHITE : COLOR_BLACK,
+                         i + 1 == highlight ? COLOR_BLUE : COLOR_LIGHT_GRAY);
         }
-        draw_text_bg(menu_label_x[i], 1, menu_labels[i],
-                     menu_label_w[i], fg, bg);
+        menu_bar_drawn = highlight;
     }
 
-    /* RCI demand indicators, right-aligned in menu bar */
-    sprintf(buf, "R%+d", game->rci_demand[0]);
-    draw_text_bg(490, 1, buf, 4,
-                 game->rci_demand[0] > 0 ? COLOR_GREEN : COLOR_RED,
-                 COLOR_LIGHT_GRAY);
-
-    sprintf(buf, "C%+d", game->rci_demand[1]);
-    draw_text_bg(542, 1, buf, 4,
-                 game->rci_demand[1] > 0 ? COLOR_BLUE : COLOR_RED,
-                 COLOR_LIGHT_GRAY);
-
-    sprintf(buf, "I%+d", game->rci_demand[2]);
-    draw_text_bg(594, 1, buf, 4,
-                 game->rci_demand[2] > 0 ? COLOR_BROWN : COLOR_RED,
-                 COLOR_LIGHT_GRAY);
+    draw_demand(F_DEMAND_R, 416, 'R', game->rci_demand[0], COLOR_GREEN);
+    draw_demand(F_DEMAND_C, 490, 'C', game->rci_demand[1], COLOR_BLUE);
+    draw_demand(F_DEMAND_I, 564, 'I', game->rci_demand[2], COLOR_BROWN);
 }
 
-void draw_menu_dropdown(GameState* game) {
-    const MenuItem *items;
-    int count, i, vis_row;
-    int drop_x, drop_w, drop_h;
-    int item_y;
-    int visible_count;
+#define DROP_WIDTH 210
+#define DROP_ROW   16
 
-    if (!game->menu_active)
-        return;
+/*
+ * Menu item at a screen position in the open dropdown, allowing for
+ * collapsed items.  Returns -1 when the position is outside.
+ */
+int menu_item_at(GameState *game, int x, int y) {
+    const MenuItem *items = menu_items[game->menu_selected];
+    int i, row, left = menu_label_x[game->menu_selected];
 
-    items = menu_items[game->menu_selected];
-    count = menu_counts[game->menu_selected];
-
-    /* Count visible items */
-    visible_count = 0;
-    for (i = 0; i < count; i++) {
-        if (!menu_item_hidden(items[i].flags, game->menu_expand))
-            visible_count++;
+    if (x < left || x >= left + DROP_WIDTH || y < MENU_BAR_HEIGHT + 1) return -1;
+    row = (y - MENU_BAR_HEIGHT - 1) / DROP_ROW;
+    for (i = 0; i < menu_counts[game->menu_selected]; i++) {
+        if (menu_item_hidden(items[i].flags, game->menu_expand)) continue;
+        if (row-- == 0) return i;
     }
-
-    /* Dropdown position */
-    drop_x = menu_label_x[game->menu_selected];
-    drop_w = 210;  /* fixed width for all dropdowns */
-    drop_h = visible_count * 16 + 2;  /* 16px per row + 2px border */
-
-    /* White background with black border */
-    draw_filled_rect(drop_x, MENU_BAR_HEIGHT, drop_w, drop_h, COLOR_WHITE);
-    draw_rect(drop_x, MENU_BAR_HEIGHT, drop_w, drop_h, COLOR_BLACK);
-
-    vis_row = 0;
-    for (i = 0; i < count; i++) {
-        unsigned char fg, bg;
-
-        /* Skip hidden (collapsed) children */
-        if (menu_item_hidden(items[i].flags, game->menu_expand))
-            continue;
-
-        item_y = MENU_BAR_HEIGHT + 1 + vis_row * 16;
-
-        if (items[i].flags & MF_HEADING) {
-            fg = COLOR_DARK_GRAY;
-            bg = COLOR_WHITE;
-        } else if (items[i].flags & MF_DISABLED) {
-            fg = COLOR_DARK_GRAY;
-            bg = COLOR_WHITE;
-        } else if (game->menu_drop_sel == i) {
-            fg = COLOR_WHITE;
-            bg = COLOR_BLUE;
-            draw_filled_rect(drop_x + 1, item_y, drop_w - 2, 16, COLOR_BLUE);
-        } else {
-            fg = COLOR_BLACK;
-            bg = COLOR_WHITE;
-        }
-
-        /* Show tick/indicator marks */
-        if ((items[i].action == 7 &&
-             (game->overlay_flags & items[i].tile_type)) ||
-            (items[i].action == 9 &&
-             items[i].tile_type == game->game_speed) ||
-            (items[i].action == 11 && game->auto_budget) ||
-            (items[i].action == 15 && game->show_newspaper) ||
-            (items[i].action == 16 && game->debug_mode)) {
-            draw_text_bg(drop_x + 4, item_y + 1, "*", 1, fg, bg);
-        } else if (items[i].flags & MF_COLLAPSIBLE) {
-            /* Show expand/collapse arrow */
-            int expanded = 0;
-            if (items[i].tile_type == TILE_RESIDENTIAL) expanded = game->menu_expand & 1;
-            else if (items[i].tile_type == TILE_COMMERCIAL) expanded = game->menu_expand & 2;
-            else if (items[i].tile_type == TILE_INDUSTRIAL) expanded = game->menu_expand & 4;
-            draw_text_bg(drop_x + 4, item_y + 1, expanded ? "-" : "+", 1, fg, bg);
-        } else {
-            draw_text_bg(drop_x + 4, item_y + 1, " ", 1, fg, bg);
-        }
-        draw_text_bg(drop_x + 16, item_y + 1, items[i].label, 16, fg, bg);
-        vis_row++;
-    }
+    return -1;
 }
 
-void draw_human_view(GameState* game) {
-    Human* human;
-    char buffer[64];
-    int y_pos = 30;
+static void draw_menu_row(GameState *game, const MenuItem *item, int selected,
+                          int x, int y) {
+    unsigned char fg = selected ? COLOR_WHITE : COLOR_BLACK;
+    unsigned char bg = selected ? COLOR_BLUE : COLOR_WHITE;
+    const char *mark = " ";
 
-    if (game->selected_human >= game->num_humans) {
-        game->game_state = STATE_CITY_VIEW;
-        return;
+    if (item->flags & (MF_HEADING | MF_DISABLED)) {
+        fg = COLOR_DARK_GRAY;
+        bg = COLOR_WHITE;
+    }
+    if ((item->action == 7 && (game->overlay_flags & item->tile_type)) ||
+        (item->action == 9 && item->tile_type == game->game_speed) ||
+        (item->action == 11 && game->auto_budget) ||
+        (item->action == 15 && game->show_newspaper) ||
+        (item->action == 16 && game->debug_mode))
+        mark = "*";
+    else if (item->flags & MF_COLLAPSIBLE)
+        mark = (game->menu_expand & (1 << (item->tile_type - TILE_RESIDENTIAL))) ? "-" : "+";
+
+    draw_filled_rect(x + 1, y, DROP_WIDTH - 2, DROP_ROW, bg);
+    draw_text_bg(x + 4, y + 1, mark, 1, fg, bg);
+    draw_text_bg(x + 16, y + 1, item->label, 16, fg, bg);
+}
+
+/* full=0 only repaints the rows whose highlight moved */
+void draw_menu_dropdown(GameState* game, int full) {
+    static int last_sel = -1;
+    const MenuItem *items = menu_items[game->menu_selected];
+    int count = menu_counts[game->menu_selected];
+    int x = menu_label_x[game->menu_selected];
+    int i, y = MENU_BAR_HEIGHT + 1;
+
+    if (!game->menu_active) return;
+    for (i = 0; i < count; i++) {
+        if (menu_item_hidden(items[i].flags, game->menu_expand)) continue;
+        if (full || i == last_sel || i == game->menu_drop_sel)
+            draw_menu_row(game, &items[i], i == game->menu_drop_sel, x, y);
+        y += DROP_ROW;
+    }
+    if (full)
+        draw_rect(x, MENU_BAR_HEIGHT, DROP_WIDTH, y + 1 - MENU_BAR_HEIGHT, COLOR_BLACK);
+    last_sel = game->menu_drop_sel;
+}
+
+static void human_line(int y, const char *text, unsigned char color) {
+    draw_text_bg(20, y, text, 32, color, COLOR_BLACK);
+}
+
+/* full=0 rewrites the text in place, without clearing the screen */
+void draw_human_view(GameState* game, int full) {
+    Human* human = &game->humans[game->selected_human];
+    char buf[64];
+
+    if (full) {
+        clear_screen(COLOR_DARK_GRAY);
+        draw_filled_rect(10, 5, 400, 20, COLOR_BLUE);
+        draw_text(14, 8, "CITIZEN DETAILS", COLOR_WHITE);
+        draw_filled_rect(10, 30, 410, 280, COLOR_BLACK);
+        draw_rect(10, 30, 410, 280, COLOR_LIGHT_GRAY);
+        draw_text(10, 326, "Press ESC to return", COLOR_LIGHT_GRAY);
     }
 
-    human = &game->humans[game->selected_human];
-
-    clear_screen(COLOR_DARK_GRAY);
-
-    /* Title bar */
-    draw_filled_rect(10, 5, 400, 20, COLOR_BLUE);
-    draw_text(14, 8, "CITIZEN DETAILS", COLOR_WHITE);
-
-    /* Info panel background */
-    draw_filled_rect(10, y_pos, 400, 280, COLOR_BLACK);
-    draw_rect(10, y_pos, 400, 280, COLOR_LIGHT_GRAY);
-
-    y_pos += 10;
-
-    /* Name */
-    draw_text(20, y_pos, "Name:", COLOR_LIGHT_CYAN);
-    draw_text(80, y_pos, human->name, COLOR_WHITE);
-    y_pos += 22;
-
-    /* Age */
-    sprintf(buffer, "Age: %u", (unsigned)human->age);
-    draw_text(20, y_pos, buffer, COLOR_LIGHT_CYAN);
-    y_pos += 22;
-
-    /* Activity */
-    draw_text(20, y_pos, "Activity:", COLOR_LIGHT_CYAN);
-    draw_text(128, y_pos, get_activity_name(human->activity), COLOR_YELLOW);
-    y_pos += 22;
-
-    /* Location */
-    sprintf(buffer, "Location: %u,%u", (unsigned)human->x, (unsigned)human->y);
-    draw_text(20, y_pos, buffer, COLOR_LIGHT_CYAN);
-    y_pos += 22;
-
-    /* Home */
-    sprintf(buffer, "Home: %u,%u", (unsigned)human->home_x, (unsigned)human->home_y);
-    draw_text(20, y_pos, buffer, COLOR_LIGHT_CYAN);
-    y_pos += 22;
-
-    /* Work */
-    sprintf(buffer, "Work: %u,%u", (unsigned)human->work_x, (unsigned)human->work_y);
-    draw_text(20, y_pos, buffer, COLOR_LIGHT_CYAN);
-    y_pos += 22;
-
-    /* Stats */
-    sprintf(buffer, "Happiness: %u%%", (unsigned)human->happiness);
-    draw_text(20, y_pos, buffer, COLOR_GREEN);
-    y_pos += 20;
-
-    sprintf(buffer, "Health: %u%%", (unsigned)human->health);
-    draw_text(20, y_pos, buffer, COLOR_GREEN);
-    y_pos += 20;
-
-    sprintf(buffer, "Wealth: %u%%", (unsigned)human->wealth);
-    draw_text(20, y_pos, buffer, COLOR_GREEN);
-    y_pos += 20;
-
-    sprintf(buffer, "Education: %u%%", (unsigned)human->education);
-    draw_text(20, y_pos, buffer, COLOR_GREEN);
-
-    /* Instructions */
-    draw_text(10, 326, "Press ESC to return", COLOR_LIGHT_GRAY);
+    sprintf(buf, "Name: %s", human->name);
+    human_line(40, buf, COLOR_WHITE);
+    sprintf(buf, "Age: %u", (unsigned)human->age);
+    human_line(62, buf, COLOR_LIGHT_CYAN);
+    sprintf(buf, "Activity: %s", get_activity_name(human->activity));
+    human_line(84, buf, COLOR_YELLOW);
+    sprintf(buf, "Location: %u,%u", (unsigned)human->x, (unsigned)human->y);
+    human_line(106, buf, COLOR_LIGHT_CYAN);
+    sprintf(buf, "Home: %u,%u", (unsigned)human->home_x, (unsigned)human->home_y);
+    human_line(128, buf, COLOR_LIGHT_CYAN);
+    if (human->work_x == human->home_x && human->work_y == human->home_y)
+        strcpy(buf, "Work: unemployed");
+    else
+        sprintf(buf, "Work: %u,%u", (unsigned)human->work_x, (unsigned)human->work_y);
+    human_line(150, buf, COLOR_LIGHT_CYAN);
+    sprintf(buf, "Happiness: %u%%", (unsigned)human->happiness);
+    human_line(172, buf, COLOR_GREEN);
+    sprintf(buf, "Health: %u%%", (unsigned)human->health);
+    human_line(192, buf, COLOR_GREEN);
+    sprintf(buf, "Wealth: %u%%", (unsigned)human->wealth);
+    human_line(212, buf, COLOR_GREEN);
+    sprintf(buf, "Education: %u%%", (unsigned)human->education);
+    human_line(232, buf, COLOR_GREEN);
 }

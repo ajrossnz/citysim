@@ -47,6 +47,20 @@
 #define TILE_DIRT 18
 #define TILE_AIRPORT 19
 
+#define IS_ZONE(t) ((t) >= TILE_RESIDENTIAL && (t) <= TILE_INDUSTRIAL)
+
+/* Residents of a residential zone with n of its 9 cells occupied */
+#define ZONE_RESIDENTS(n) ((n) == 9 ? 1000U : (unsigned)(n) * 111U)
+
+/* Yearly accounts: income first, then costs in department order */
+#define ACC_TAX       0
+#define ACC_POLICE    1
+#define ACC_FIRE      2
+#define ACC_HEALTH    3
+#define ACC_EDUCATION 4
+#define ACC_ROADS     5
+#define NUM_ACCOUNTS  6
+
 /* Game States */
 #define STATE_CITY_VIEW 0
 #define STATE_HUMAN_VIEW 1
@@ -179,7 +193,7 @@ typedef struct {
     unsigned int r_pop;             /* populated residential sub-tiles */
     unsigned int c_pop;             /* populated commercial sub-tiles */
     unsigned int i_pop;             /* populated industrial sub-tiles */
-    unsigned char needs_redraw;     /* 1 = force full map redraw next frame */
+    unsigned char view_dirty;       /* 1 = map tiles changed, refresh the view */
     unsigned char menu_expand;      /* bitfield: 1=R expanded, 2=C expanded, 4=I expanded */
 
     /* Budget & department funding (percentages 0-100) */
@@ -190,13 +204,8 @@ typedef struct {
     unsigned char auto_budget;      /* 1=skip annual budget popup (default 1) */
     unsigned char show_newspaper;   /* 1=show newspaper at year end (default 1) */
 
-    /* Annual accounting (computed at year end) */
-    long year_revenue;              /* tax income for last year */
-    long year_road_cost;            /* road maintenance cost */
-    long year_police_cost;          /* police department cost */
-    long year_fire_cost;            /* fire department cost */
-    long year_health_cost;          /* health department cost */
-    long year_education_cost;       /* education department cost */
+    long this_year[NUM_ACCOUNTS];   /* running totals since 1 January */
+    long last_year[NUM_ACCOUNTS];   /* totals for the previous year */
     unsigned int last_year_day;     /* game_day at last year-end processing */
 
     /* Newspaper state */
@@ -216,17 +225,35 @@ typedef struct {
     unsigned char save_exists[19];  /* 1=slot has a valid save file */
 } GameState;
 
-/* Road/rail tile selection table entry */
-typedef struct { unsigned char art; unsigned char rot; } RoadTableEntry;
-extern const RoadTableEntry road_table[16];
+/* City-wide demand calculation (percentages) */
+typedef struct {
+    long employment;            /* jobs per resident */
+    long labor;                 /* workers per job, 0-130 */
+    long ratio[3];              /* projected / actual size for R, C, I */
+    int target[3];              /* where rci_demand is heading */
+    int tax_bonus;
+} Valves;
+
+/* Growth assessment of one 3x3 zone */
+typedef struct {
+    int pop_count;              /* occupied cells, 0-9 */
+    int has_road;
+    int demand;                 /* city-wide demand for this zone type */
+    int local;                  /* effect of the zone's surroundings */
+    int score;                  /* demand + local */
+    int grow_chance;            /* percent, 0 = cannot grow */
+    int decay_chance;           /* percent, 0 = stable */
+} ZoneEval;
+
 unsigned char neighbor_mask(GameState*, unsigned short, unsigned short, unsigned char);
+int road_is_turn(unsigned char mask);
 
 /* Mouse state */
 typedef struct {
     unsigned short pixel_x;   /* Raw pixel position from driver */
     unsigned short pixel_y;
     unsigned char buttons;    /* Bit 0 = left, bit 1 = right */
-    unsigned char present;    /* 1 if mouse driver detected */
+    unsigned char clicked;    /* 1 if left was pressed since the last read */
 } MouseState;
 
 /* Function Prototypes */
@@ -240,15 +267,15 @@ void mouse_hide(void);
 /* Graphics Functions */
 void init_ega(void);
 void set_text_mode(void);
-void set_pixel(int x, int y, unsigned char color);
-void draw_tile(int screen_x, int screen_y, unsigned char tile_type);
+void invalidate_view(void);
+void invalidate_ui(void);
+void get_view_size(int zoom, int *tiles_x, int *tiles_y);
 void draw_map(GameState* game);
-void draw_single_tile(GameState* game, unsigned short map_x, unsigned short map_y);
-void draw_tile_in_context(int screen_x, int screen_y, GameState* game, unsigned short map_x, unsigned short map_y);
+void erase_cursor(GameState *game, int map_x, int map_y, unsigned char tool);
 int get_tool_size(unsigned char tool);
 void draw_cursor(GameState* game);
 void draw_ui(GameState* game);
-void draw_human_view(GameState* game);
+void draw_human_view(GameState* game, int full);
 void clear_screen(unsigned char color);
 void draw_rect(int x, int y, int width, int height, unsigned char color);
 void draw_filled_rect(int x, int y, int width, int height, unsigned char color);
@@ -260,15 +287,14 @@ void draw_debug_query(GameState* game);
 void draw_newspaper(GameState* game);
 void draw_help_screen(void);
 void draw_about_screen(GameState* game);
-void draw_budget_screen(GameState* game);
+void draw_budget_screen(GameState* game, int selected);
 void draw_file_browser(GameState* game);
 void draw_splash_screen(void);
 void draw_difficulty_screen(void);
 unsigned char get_tile_color(unsigned char tile_type);
-void draw_map_zoomed(GameState* game);
-void draw_overlays(GameState* game);
 void draw_menu_bar(GameState* game);
-void draw_menu_dropdown(GameState* game);
+void draw_menu_dropdown(GameState* game, int full);
+int menu_item_at(GameState *game, int x, int y);
 signed char menu_first_selectable(int menu_idx, unsigned char expand);
 signed char menu_next_selectable(int menu_idx, int cur, int dir, unsigned char expand);
 int menu_item_hidden(unsigned char flags, unsigned char expand);
@@ -302,7 +328,13 @@ void init_game(GameState* game);
 void update_game(GameState* game);
 void update_humans(GameState* game);
 void update_buildings(GameState* game);
-void update_tile_services(GameState* game);
+void update_services(GameState* game);
+void update_environment(GameState* game);
+void compute_valves(const GameState* game, Valves* v);
+void evaluate_zone(const GameState* game, int x, int y, ZoneEval* ev);
+long accounts_net(const long *accounts);
+void set_difficulty(GameState* game, unsigned char difficulty);
+void map_reloaded(GameState* game);
 void spawn_human(GameState* game, unsigned short x, unsigned short y);
 void handle_input(GameState* game);
 void handle_menu_input(GameState* game, int key, int extended);

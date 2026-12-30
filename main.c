@@ -1,105 +1,387 @@
 #include "citysim.h"
 
-int main(void) {
-    static GameState game;
-    static MouseState mouse;
-    int running = 1;
-    int first_render = 1;
-    unsigned int last_game_time = 0;
-    long last_funds = 0;
-    unsigned char last_tool = 0;
-    unsigned char last_density = 0;
-    unsigned char old_zoom_level = 0;
-    unsigned int flash_timer = 0;
-    int has_mouse = 0;
-    unsigned char last_buttons = 0;
-    unsigned short last_mouse_x = 0;
-    unsigned short last_mouse_y = 0;
-    unsigned char last_menu_active = 0;
-    unsigned char last_menu_selected = 0;
-    signed char last_menu_drop_sel = -1;
-    unsigned char last_overlay_flags = 0;
-    unsigned char pop_snap[VIEW_TILES_Y][VIEW_TILES_X];
-    int snap_x, snap_y, pop_changed;
-    /* Enter graphics mode */
-    init_ega();
+/* BIOS tick counter, 18.2 per second.  Mapped 1:1 under DOS/4GW. */
+#define BIOS_TICKS (*(volatile unsigned long *)0x46C)
 
-    /* Try to init mouse; hide hardware cursor (we draw our own) */
-    has_mouse = mouse_init();
-    if (has_mouse)
-        mouse_hide();
+/* Most keys handled per frame, so that auto-repeat cannot queue up faster
+ * than a slow machine draws */
+#define MAX_KEYS_PER_FRAME 8
 
-    /* Splash screen — count wait loops for random seed entropy */
-    draw_splash_screen();
-    while (1) {
-        flash_timer++;  /* reuse as entropy counter */
-        if (kbhit()) {
-            int sk = getch();
-            if (sk == '1') {
-                /* New city — pick difficulty */
-                init_game(&game);
-                draw_difficulty_screen();
-                while (1) {
-                    flash_timer++;
-                    if (kbhit()) {
-                        int dk = getch();
-                        if (dk == '1') { game.difficulty = DIFFICULTY_EASY;   break; }
-                        if (dk == '2') { game.difficulty = DIFFICULTY_MEDIUM; break; }
-                        if (dk == '3') { game.difficulty = DIFFICULTY_HARD;   break; }
-                    }
-                    delay(50);
-                }
-                /* Generate terrain — flash_timer varies based on user wait time */
-                generate_terrain(&game, flash_timer);
-                break;
-            } else if (sk == '2') {
-                init_game(&game);
-                generate_terrain(&game, flash_timer);
-                game.save_mode = 1;
-                game.save_slot = 0;
-                game.save_naming = 0;
-                scan_save_slots(&game);
-                game.game_state = STATE_FILE_BROWSER;
-                break;
-            } else if (sk == '3') {
-                set_text_mode();
-                return 0;
-            }
-        }
-        delay(50);
+static GameState game;
+
+/* What the city screen currently shows, to find out what needs redrawing */
+static struct {
+    unsigned short scroll_x, scroll_y;
+    unsigned short cursor_x, cursor_y;
+    unsigned char tool, density, zoom, overlays, query_mode, popup;
+    unsigned char menu_active, menu_selected, menu_expand, menu_marks;
+    signed char menu_drop_sel;
+    unsigned int time;
+    long funds;
+    int blink;                  /* frames since the cursor blink restarted */
+} shown;
+
+/* Wait for the next timer tick.  Returns at once if the frame already took
+ * longer than that, so slow machines lose no extra time. */
+static void wait_frame(void) {
+    static unsigned long last = 0;
+    while (BIOS_TICKS == last) {}
+    last = BIOS_TICKS;
+}
+
+/* Wait for a key.  Extended keys are returned as 256 + scan code.
+ * Gives up after max_ticks (0 = never) and returns -1. */
+static int wait_key(unsigned long max_ticks) {
+    unsigned long start = BIOS_TICKS;
+    int key;
+    while (!kbhit()) {
+        if (max_ticks && BIOS_TICKS - start >= max_ticks) return -1;
     }
-    last_funds = game.funds;
-    last_tool = game.current_tool;
+    key = getch();
+    if (key == 0 || key == 0xE0) key = 256 + getch();
+    return key;
+}
 
-    /* Main game loop */
-    while (running) {
-        int needs_ui_update = 0;
-        int scroll_changed = 0;
-        int cursor_changed = 0;
-        int zoom_changed = 0;
-        unsigned short old_cursor_x = game.cursor_x;
-        unsigned short old_cursor_y = game.cursor_y;
-        unsigned short old_scroll_x = game.scroll_x;
-        unsigned short old_scroll_y = game.scroll_y;
-        unsigned char old_tile;
+static void flush_keys(void) {
+    while (kbhit()) getch();
+}
 
-        /* Snapshot visible tile population before update (zoom 0 only) */
-        pop_changed = 0;
-        if (game.game_state == STATE_CITY_VIEW && game.zoom_level == 0) {
-            for (snap_y = 0; snap_y < VIEW_TILES_Y; snap_y++) {
-                for (snap_x = 0; snap_x < VIEW_TILES_X; snap_x++) {
-                    unsigned short mx = game.scroll_x + snap_x;
-                    unsigned short my = game.scroll_y + snap_y;
-                    if (mx < MAP_WIDTH && my < MAP_HEIGHT)
-                        pop_snap[snap_y][snap_x] = game.map[my][mx].population;
-                    else
-                        pop_snap[snap_y][snap_x] = 0;
-                }
-            }
+static void quit(void) {
+    set_text_mode();
+    printf("Thanks for playing CitySim!\n");
+    exit(0);
+}
+
+/* ---- Full-screen dialogs.  Each returns when dismissed. ---- */
+
+static void run_budget(void) {
+    int selected = 0;
+    draw_budget_screen(&game, selected);
+    for (;;) {
+        int step = 0, key = wait_key(0);
+        if (key == 27 || key == 13) return;
+        if (key == 't' || key == 'T') selected = 0;
+        else if (key >= '1' && key <= '4') selected = key - '0';
+        else if (key == 256 + 72) selected = (selected + 4) % 5;
+        else if (key == 256 + 80) selected = (selected + 1) % 5;
+        else if (key == '+' || key == '=' || key == 256 + 77) step = 1;
+        else if (key == '-' || key == '_' || key == 256 + 75) step = -1;
+        else continue;
+
+        if (selected == 0) {
+            int tax = game.city_tax + step;
+            if (tax >= 0 && tax <= 20) game.city_tax = (unsigned char)tax;
+        } else {
+            unsigned char *fund = selected == 1 ? &game.fund_police :
+                                  selected == 2 ? &game.fund_fire :
+                                  selected == 3 ? &game.fund_health :
+                                                  &game.fund_education;
+            int percent = *fund + step * 10;
+            if (percent >= 0 && percent <= 100) *fund = (unsigned char)percent;
         }
+        draw_budget_screen(&game, selected);
+    }
+}
 
-        /* Year-end popups: newspaper first, then budget (if not auto) */
-        if (game.game_state == STATE_CITY_VIEW && !game.menu_active) {
+static void show_message(const char *text) {
+    draw_filled_rect(120, 150, 400, 50, COLOR_RED);
+    draw_rect(120, 150, 400, 50, COLOR_WHITE);
+    draw_text(140, 168, text, COLOR_WHITE);
+    flush_keys();
+    wait_key(0);
+}
+
+/* Returns 1 if a city was saved or loaded, 0 if cancelled */
+static int run_file_browser(void) {
+    char filename[16];
+
+    draw_file_browser(&game);
+    for (;;) {
+        int key = wait_key(0);
+        sprintf(filename, "CITYSIM.S%02d", game.save_slot + 1);
+
+        if (game.save_naming) {
+            if (key == 27) {
+                game.save_naming = 0;
+            } else if (key == 13) {
+                game.save_naming = 0;
+                if (save_game(&game, filename, game.save_input)) return 1;
+                show_message("Could not save. Disk full?");
+                scan_save_slots(&game);
+            } else if (key == 8) {
+                if (game.save_input_len > 0)
+                    game.save_input[--game.save_input_len] = '\0';
+            } else if (key >= 32 && key <= 126 && game.save_input_len < 25) {
+                game.save_input[game.save_input_len++] = (char)key;
+                game.save_input[game.save_input_len] = '\0';
+            } else {
+                continue;
+            }
+        } else if (key == 27) {
+            return 0;
+        } else if (key == 256 + 72) {
+            if (game.save_slot > 0) game.save_slot--;
+        } else if (key == 256 + 80) {
+            if (game.save_slot < 18) game.save_slot++;
+        } else if (key == 13 && game.save_mode == 0) {
+            /* Start from the existing name, if any */
+            strcpy(game.save_input, game.save_exists[game.save_slot]
+                                    ? game.save_names[game.save_slot] : "");
+            game.save_input_len = (unsigned char)strlen(game.save_input);
+            game.save_naming = 1;
+        } else if (key == 13 && game.save_exists[game.save_slot]) {
+            int slot = game.save_slot;
+            int result = load_game(&game, filename);
+            if (result > 0) return 1;
+            show_message("This save cannot be loaded.");
+            game.save_mode = 1;
+            game.save_slot = (unsigned char)slot;
+            scan_save_slots(&game);
+        } else {
+            continue;
+        }
+        draw_file_browser(&game);
+    }
+}
+
+/*
+ * Title screen: new city, load or quit.  With in_game set, ESC returns to
+ * the current city.  The time taken to answer seeds the terrain.
+ */
+static void run_title(int in_game) {
+    for (;;) {
+        int key;
+        draw_splash_screen();
+        key = wait_key(0);
+        if (key == '3') quit();
+        if (key == 27 && in_game) return;
+        if (key == '1') {
+            draw_difficulty_screen();
+            do key = wait_key(0);
+            while (key != 27 && (key < '1' || key > '3'));
+            if (key == 27) continue;
+            init_game(&game);
+            set_difficulty(&game, (unsigned char)(key - '1'));
+            generate_terrain(&game, (unsigned int)BIOS_TICKS);
+            return;
+        }
+        if (key == '2') {
+            if (!in_game) init_game(&game);
+            game.save_mode = 1;
+            game.save_slot = 0;
+            game.save_naming = 0;
+            scan_save_slots(&game);
+            if (run_file_browser()) return;
+        }
+    }
+}
+
+/* Show the dialog for the current game state, then return to the city */
+static void run_dialog(void) {
+    unsigned char state = game.game_state;
+    int key;
+
+    flush_keys();
+    game.game_state = STATE_CITY_VIEW;
+    switch (state) {
+        case STATE_MENU:
+            draw_help_screen();
+            do key = wait_key(0); while (key != 27 && key != 256 + 59);
+            break;
+        case STATE_ABOUT:
+            draw_about_screen(&game);
+            wait_key(0);
+            break;
+        case STATE_BUDGET:
+            run_budget();
+            break;
+        case STATE_NEWSPAPER:
+            draw_newspaper(&game);
+            wait_key(60 * 18);      /* closes by itself after a minute */
+            break;
+        case STATE_FILE_BROWSER:
+            run_file_browser();
+            break;
+        case STATE_SPLASH:
+            run_title(1);
+            break;
+    }
+}
+
+/* ---- Mouse ---- */
+
+static void open_menu_at(int x) {
+    int i;
+    for (i = NUM_MENUS - 1; i > 0; i--)
+        if (x >= menu_label_x[i]) break;
+    if (game.menu_active && game.menu_selected == i) return;
+    game.menu_active = 1;
+    game.menu_selected = (unsigned char)i;
+    game.menu_drop_sel = menu_first_selectable(i, game.menu_expand);
+}
+
+static void handle_mouse(void) {
+    static unsigned short last_x = 0, last_y = 0;
+    MouseState mouse;
+    int moved, x, y;
+
+    mouse_read(&mouse);
+    x = mouse.pixel_x;
+    y = mouse.pixel_y;
+    moved = x != last_x || y != last_y;
+    last_x = mouse.pixel_x;
+    last_y = mouse.pixel_y;
+
+    if (game.game_state != STATE_CITY_VIEW || (!moved && !mouse.clicked))
+        return;
+
+    if (game.query_popup) {
+        if (mouse.clicked) game.query_popup = 0;
+        return;
+    }
+
+    if (game.menu_active) {
+        int item = menu_item_at(&game, x, y);
+        if (y < MENU_BAR_HEIGHT) {
+            open_menu_at(x);
+        } else if (item >= 0) {
+            game.menu_drop_sel = (signed char)item;
+            if (mouse.clicked) handle_menu_input(&game, 13, 0);
+        } else if (mouse.clicked) {
+            game.menu_active = 0;
+        }
+        return;
+    }
+
+    if (y < MENU_BAR_HEIGHT) {
+        if (mouse.clicked) open_menu_at(x);
+    } else if (y < MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE && x < SCREEN_WIDTH &&
+               game.zoom_level == 0) {
+        game.cursor_x = game.scroll_x + x / TILE_SIZE;
+        game.cursor_y = game.scroll_y + (y - MAP_Y_OFFSET) / TILE_SIZE;
+        if (!mouse.clicked) return;
+        if (game.query_mode)
+            game.query_popup = 1;
+        else if (game.current_tool == TILE_BULLDOZER)
+            bulldoze_tile(&game, game.cursor_x, game.cursor_y);
+        else
+            place_tile(&game, game.cursor_x, game.cursor_y, game.current_tool);
+    }
+}
+
+/* ---- City screen ---- */
+
+/* Options that show a tick in the open menu */
+static unsigned char menu_marks(void) {
+    return (unsigned char)(game.auto_budget | (game.show_newspaper << 1) |
+                           (game.debug_mode << 2) | (game.game_speed << 3));
+}
+
+/* Bring the city screen up to date, drawing only what changed.
+ * full=1 when something else was on the screen. */
+static void render_city(int full) {
+    int menu_moved, map_changed, ui_changed, redraw_cursor = 0;
+
+    if (game.query_popup) {
+        /* Drawn once; the city waits behind it */
+        if (!shown.popup || full) {
+            if (full) draw_map(&game);
+            if (game.debug_mode) draw_debug_query(&game);
+            else draw_query_popup(&game);
+            shown.popup = 1;
+        }
+        return;
+    }
+    if (shown.popup) {
+        shown.popup = 0;
+        full = 1;
+    }
+
+    menu_moved = shown.menu_active != game.menu_active ||
+                 (game.menu_active && (shown.menu_selected != game.menu_selected ||
+                                       shown.menu_expand != game.menu_expand));
+    if (shown.zoom != game.zoom_level) full = 1;
+    if (full) invalidate_ui();
+    if (full || menu_moved) invalidate_view();
+
+    map_changed = full || menu_moved ||
+                  shown.scroll_x != game.scroll_x || shown.scroll_y != game.scroll_y ||
+                  shown.overlays != game.overlay_flags;
+    /* Zoomed out, buildings look the same whether occupied or not */
+    if (game.view_dirty && (game.zoom_level == 0 || game.overlay_flags))
+        map_changed = 1;
+    game.view_dirty = 0;
+
+    ui_changed = full || shown.time != game.game_time || shown.funds != game.funds ||
+                 shown.tool != game.current_tool || shown.density != game.current_density ||
+                 shown.query_mode != game.query_mode || menu_moved;
+
+    /* The cursor: solid while moving, otherwise 6 frames on and 2 off */
+    if (shown.cursor_x != game.cursor_x || shown.cursor_y != game.cursor_y ||
+        shown.tool != game.current_tool) {
+        if (!map_changed)
+            erase_cursor(&game, shown.cursor_x, shown.cursor_y, shown.tool);
+        shown.blink = 0;
+        redraw_cursor = 1;
+    } else if (!game.menu_active) {
+        shown.blink = (shown.blink + 1) & 7;
+        if (shown.blink == 0) redraw_cursor = 1;
+        if (shown.blink == 6 && !map_changed)
+            erase_cursor(&game, game.cursor_x, game.cursor_y, game.current_tool);
+    }
+
+    if (map_changed) {
+        draw_map(&game);
+        redraw_cursor = 1;
+    }
+    if (redraw_cursor && shown.blink < 6)
+        draw_cursor(&game);
+
+    if (ui_changed) {
+        draw_menu_bar(&game);
+        draw_ui(&game);
+    }
+
+    if (game.menu_active) {
+        int all = map_changed || shown.menu_marks != menu_marks();
+        if (all || shown.menu_drop_sel != game.menu_drop_sel)
+            draw_menu_dropdown(&game, all);
+    }
+
+    shown.scroll_x = game.scroll_x;
+    shown.scroll_y = game.scroll_y;
+    shown.cursor_x = game.cursor_x;
+    shown.cursor_y = game.cursor_y;
+    shown.tool = game.current_tool;
+    shown.density = game.current_density;
+    shown.zoom = game.zoom_level;
+    shown.overlays = game.overlay_flags;
+    shown.query_mode = game.query_mode;
+    shown.menu_active = game.menu_active;
+    shown.menu_selected = game.menu_selected;
+    shown.menu_expand = game.menu_expand;
+    shown.menu_drop_sel = game.menu_drop_sel;
+    shown.menu_marks = menu_marks();
+    shown.time = game.game_time;
+    shown.funds = game.funds;
+}
+
+int main(void) {
+    /* Simulation ticks per frame: pause, slow, normal, fast, fastest */
+    static const int ticks_per_frame[] = { 0, 1, 2, 5, 20 };
+    unsigned long last_tick;
+    unsigned int human_time = 0;
+    int last_state = -1;        /* -1 = the screen shows something else */
+    int has_mouse, i;
+
+    init_ega();
+    has_mouse = mouse_init();   /* the hardware cursor stays hidden */
+    run_title(0);
+    last_tick = BIOS_TICKS;
+
+    for (;;) {
+        /* Month-end popups wait until the player is back at the map */
+        if (game.game_state == STATE_CITY_VIEW && !game.menu_active && !game.query_popup) {
             if (game.pending_newspaper) {
                 game.pending_newspaper = 0;
                 game.game_state = STATE_NEWSPAPER;
@@ -109,563 +391,39 @@ int main(void) {
             }
         }
 
-        /* Update game logic (paused while menu open, popup showing, or speed==0) */
-        if (!game.menu_active && !game.query_popup && game.game_speed > 0) {
-            /* speed 1=slow(1x), 2=normal(2x), 3=fast(5x), 4=fastest(20x) */
-            static const int updates_per_frame[] = { 0, 1, 2, 5, 20 };
-            int updates = updates_per_frame[game.game_speed];
-            int u;
-            for (u = 0; u < updates; u++)
+        if (game.game_state != STATE_CITY_VIEW && game.game_state != STATE_HUMAN_VIEW) {
+            run_dialog();
+            last_state = -1;
+            continue;
+        }
+
+        /* Time stands still while a menu or popup is open */
+        if (!game.menu_active && !game.query_popup)
+            for (i = ticks_per_frame[game.game_speed]; i > 0; i--)
                 update_game(&game);
-        }
 
-        /* Track real playtime */
-        game.play_ticks++;
+        for (i = 0; i < MAX_KEYS_PER_FRAME && kbhit() &&
+                    (game.game_state == STATE_CITY_VIEW ||
+                     game.game_state == STATE_HUMAN_VIEW); i++)
+            handle_input(&game);
+        if (has_mouse) handle_mouse();
 
-        /* Remember tile under cursor before input */
-        old_tile = game.map[game.cursor_y][game.cursor_x].type;
-
-        /* Handle input */
-        handle_input(&game);
-
-        /* Poll mouse */
-        if (has_mouse) {
-            mouse_read(&mouse);
-
-            if (game.menu_active) {
-                /* Mouse in menu bar area */
-                if ((mouse.buttons & 1) && !(last_buttons & 1)) {
-                    if (mouse.pixel_y < MENU_BAR_HEIGHT) {
-                        /* Click on menu bar: determine which menu */
-                        int mi;
-                        for (mi = NUM_MENUS - 1; mi >= 0; mi--) {
-                            if ((int)mouse.pixel_x >= menu_label_x[mi]) {
-                                game.menu_selected = (unsigned char)mi;
-                                game.menu_drop_sel = menu_first_selectable(mi, game.menu_expand);
-                                break;
-                            }
-                        }
-                    } else {
-                        /* Click in dropdown area? */
-                        int drop_x = menu_label_x[game.menu_selected];
-                        int drop_w = 180;
-                        int drop_h = menu_counts[game.menu_selected] * 16 + 2;
-                        if ((int)mouse.pixel_x >= drop_x &&
-                            (int)mouse.pixel_x < drop_x + drop_w &&
-                            (int)mouse.pixel_y >= MENU_BAR_HEIGHT &&
-                            (int)mouse.pixel_y < MENU_BAR_HEIGHT + drop_h) {
-                            int item_idx = ((int)mouse.pixel_y - MENU_BAR_HEIGHT - 1) / 16;
-                            if (item_idx >= 0 && item_idx < menu_counts[game.menu_selected]) {
-                                game.menu_drop_sel = (signed char)item_idx;
-                                /* Execute selection via Enter */
-                                handle_menu_input(&game, 13, 0);
-                            }
-                        } else {
-                            /* Click outside: close menu */
-                            game.menu_active = 0;
-                        }
-                    }
-                } else if (!(mouse.buttons & 1) &&
-                           (mouse.pixel_x != last_mouse_x ||
-                            mouse.pixel_y != last_mouse_y)) {
-                    /* Track mouse hover in dropdown (only when mouse moves) */
-                    int drop_x = menu_label_x[game.menu_selected];
-                    int drop_w = 180;
-                    int drop_h = menu_counts[game.menu_selected] * 16 + 2;
-                    if ((int)mouse.pixel_y < MENU_BAR_HEIGHT) {
-                        /* Hovering over menu bar: switch menus */
-                        int mi;
-                        for (mi = NUM_MENUS - 1; mi >= 0; mi--) {
-                            if ((int)mouse.pixel_x >= menu_label_x[mi]) {
-                                game.menu_selected = (unsigned char)mi;
-                                game.menu_drop_sel = menu_first_selectable(mi, game.menu_expand);
-                                break;
-                            }
-                        }
-                    } else if ((int)mouse.pixel_x >= drop_x &&
-                               (int)mouse.pixel_x < drop_x + drop_w &&
-                               (int)mouse.pixel_y >= MENU_BAR_HEIGHT &&
-                               (int)mouse.pixel_y < MENU_BAR_HEIGHT + drop_h) {
-                        int item_idx = ((int)mouse.pixel_y - MENU_BAR_HEIGHT - 1) / 16;
-                        if (item_idx >= 0 && item_idx < menu_counts[game.menu_selected])
-                            game.menu_drop_sel = (signed char)item_idx;
-                    }
-                }
-            } else if (game.game_state == STATE_CITY_VIEW && game.zoom_level == 0) {
-                /* Normal map mouse handling - only update cursor if mouse moved */
-                if ((mouse.pixel_x != last_mouse_x || mouse.pixel_y != last_mouse_y) &&
-                    mouse.pixel_y >= MAP_Y_OFFSET &&
-                    mouse.pixel_y < MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE) {
-                    unsigned short mx = game.scroll_x + mouse.pixel_x / TILE_SIZE;
-                    unsigned short my = game.scroll_y + (mouse.pixel_y - MAP_Y_OFFSET) / TILE_SIZE;
-                    if (mx < MAP_WIDTH && my < MAP_HEIGHT) {
-                        game.cursor_x = mx;
-                        game.cursor_y = my;
-                    }
-                }
-                /* Left click = place tile (edge-triggered) */
-                if ((mouse.buttons & 1) && !(last_buttons & 1)) {
-                    if (mouse.pixel_y < MENU_BAR_HEIGHT) {
-                        /* Click on menu bar: open menu */
-                        int mi;
-                        for (mi = NUM_MENUS - 1; mi >= 0; mi--) {
-                            if ((int)mouse.pixel_x >= menu_label_x[mi]) {
-                                game.menu_active = 1;
-                                game.menu_selected = (unsigned char)mi;
-                                game.menu_drop_sel = menu_first_selectable(mi, game.menu_expand);
-                                break;
-                            }
-                        }
-                    } else if (mouse.pixel_y >= MAP_Y_OFFSET &&
-                               mouse.pixel_y < MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE) {
-                        if (game.current_tool == TILE_BULLDOZER)
-                            bulldoze_tile(&game, game.cursor_x, game.cursor_y);
-                        else
-                            place_tile(&game, game.cursor_x, game.cursor_y, game.current_tool);
-                    }
-                }
-            }
-            last_mouse_x = mouse.pixel_x;
-            last_mouse_y = mouse.pixel_y;
-            last_buttons = mouse.buttons;
-        }
-
-        /* Detect what changed */
-        scroll_changed = (game.scroll_x != old_scroll_x ||
-                          game.scroll_y != old_scroll_y);
-        cursor_changed = (game.cursor_x != old_cursor_x ||
-                          game.cursor_y != old_cursor_y);
-        zoom_changed = (game.zoom_level != old_zoom_level);
-
-        /* Check if UI needs updating */
-        if (game.game_time != last_game_time ||
-            game.funds != last_funds ||
-            game.current_tool != last_tool ||
-            game.current_density != last_density ||
-            cursor_changed ||
-            zoom_changed) {
-            needs_ui_update = 1;
-        }
+        if (game.game_state == STATE_HUMAN_VIEW &&
+            game.selected_human >= game.num_humans)
+            game.game_state = STATE_CITY_VIEW;      /* the citizen left town */
 
         if (game.game_state == STATE_CITY_VIEW) {
-            if (game.needs_redraw) {
-                first_render = 1;
-                game.needs_redraw = 0;
-            }
-
-            /* Query popup: draw once then freeze rendering until dismissed */
-            {
-                static unsigned char popup_was_up = 0;
-                if (game.query_popup) {
-                    if (!popup_was_up) {
-                        if (game.debug_mode)
-                            draw_debug_query(&game);
-                        else
-                            draw_query_popup(&game);
-                        popup_was_up = 1;
-                    }
-                    delay(50);
-                    continue;
-                }
-                if (popup_was_up) {
-                    popup_was_up = 0;
-                    first_render = 1; /* redraw map after popup dismissed */
-                }
-            }
-            if (first_render || scroll_changed || zoom_changed) {
-                /* Full map redraw */
-                if (game.zoom_level > 0) {
-                    draw_map_zoomed(&game);
-                } else {
-                    draw_map(&game);
-                }
-                draw_overlays(&game);
-                draw_cursor(&game);
-                /* Clear status bar area on full redraw (returning from
-                   help/human view leaves stale pixels) */
-                draw_filled_rect(0, MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE,
-                                 SCREEN_WIDTH, 30, COLOR_BLACK);
-                draw_menu_bar(&game);
-                draw_ui(&game);
-                first_render = 0;
-                needs_ui_update = 0;
-            } else if (cursor_changed || game.current_tool != last_tool) {
-                /* Erase old cursor by redrawing all tiles in old footprint */
-                {
-                    int sz = get_tool_size(last_tool);
-                    int half = sz / 2;
-                    int dy, dx;
-                    for (dy = -half; dy <= half; dy++) {
-                        for (dx = -half; dx <= half; dx++) {
-                            int ry = (int)old_cursor_y + dy;
-                            int rx = (int)old_cursor_x + dx;
-                            if (ry >= 0 && ry < MAP_HEIGHT &&
-                                rx >= 0 && rx < MAP_WIDTH)
-                                draw_single_tile(&game, (unsigned short)rx,
-                                                 (unsigned short)ry);
-                        }
-                    }
-                }
-                /* Draw new cursor */
-                draw_cursor(&game);
-            } else if (game.map[game.cursor_y][game.cursor_x].type != old_tile) {
-                /* Tile was placed — redraw 5x5 area to cover 3x3 zones + neighbors */
-                {
-                    int dy, dx;
-                    for (dy = -2; dy <= 2; dy++) {
-                        for (dx = -2; dx <= 2; dx++) {
-                            int ry = (int)game.cursor_y + dy;
-                            int rx = (int)game.cursor_x + dx;
-                            if (ry >= 0 && ry < MAP_HEIGHT &&
-                                rx >= 0 && rx < MAP_WIDTH)
-                                draw_single_tile(&game, (unsigned short)rx,
-                                                 (unsigned short)ry);
-                        }
-                    }
-                }
-                draw_cursor(&game);
-            } else {
-                /* Auto-redraw tiles whose population changed */
-                if (game.zoom_level == 0) {
-                    for (snap_y = 0; snap_y < VIEW_TILES_Y; snap_y++) {
-                        for (snap_x = 0; snap_x < VIEW_TILES_X; snap_x++) {
-                            unsigned short mx = game.scroll_x + snap_x;
-                            unsigned short my = game.scroll_y + snap_y;
-                            if (mx < MAP_WIDTH && my < MAP_HEIGHT &&
-                                game.map[my][mx].population != pop_snap[snap_y][snap_x]) {
-                                draw_single_tile(&game, mx, my);
-                                pop_changed = 1;
-                            }
-                        }
-                    }
-                    if (pop_changed && !game.menu_active)
-                        draw_cursor(&game);
-                }
-
-                /* Flash: 8-frame cycle. Cursor on for 0-5, off for 6-7.
-                   Redraw tiles at transitions (frame 0 = on, frame 6 = off).
-                   Skip entirely while menu is open to avoid obscuring it. */
-                if (!game.menu_active) {
-                    flash_timer++;
-                    if (flash_timer >= 8) flash_timer = 0;
-                    if (flash_timer == 0 || flash_timer == 6) {
-                        int sz, half, dy, dx;
-                        sz = get_tool_size(game.current_tool);
-                        half = sz / 2;
-                        for (dy = -half; dy <= half; dy++) {
-                            for (dx = -half; dx <= half; dx++) {
-                                int ry = (int)game.cursor_y + dy;
-                                int rx = (int)game.cursor_x + dx;
-                                if (ry >= 0 && ry < MAP_HEIGHT &&
-                                    rx >= 0 && rx < MAP_WIDTH)
-                                    draw_single_tile(&game, (unsigned short)rx,
-                                                     (unsigned short)ry);
-                            }
-                        }
-                        if (flash_timer == 0)
-                            draw_cursor(&game);
-                    }
-                }
-            }
-
-            if (needs_ui_update) {
-                draw_ui(&game);
-                draw_menu_bar(&game);
-            }
-
-            /* Menu state changes */
-            if (game.menu_active != last_menu_active ||
-                game.menu_selected != last_menu_selected ||
-                game.menu_drop_sel != last_menu_drop_sel ||
-                game.overlay_flags != last_overlay_flags) {
-                /* Menu switched or closed: full redraw to clear old dropdown */
-                if ((last_menu_active && !game.menu_active) ||
-                    (last_menu_active && game.menu_active &&
-                     game.menu_selected != last_menu_selected) ||
-                    game.overlay_flags != last_overlay_flags) {
-                    if (game.zoom_level > 0)
-                        draw_map_zoomed(&game);
-                    else
-                        draw_map(&game);
-                    draw_overlays(&game);
-                    draw_cursor(&game);
-                    draw_filled_rect(0, MAP_Y_OFFSET + VIEW_TILES_Y * TILE_SIZE,
-                                     SCREEN_WIDTH, 30, COLOR_BLACK);
-                    draw_ui(&game);
-                }
-                draw_menu_bar(&game);
-                if (game.menu_active) {
-                    draw_menu_dropdown(&game);
-                }
-                last_menu_active = game.menu_active;
-                last_menu_selected = game.menu_selected;
-                last_menu_drop_sel = game.menu_drop_sel;
-                last_overlay_flags = game.overlay_flags;
-            }
-
-            last_game_time = game.game_time;
-            last_funds = game.funds;
-            last_tool = game.current_tool;
-            last_density = game.current_density;
-            old_zoom_level = game.zoom_level;
+            render_city(last_state != STATE_CITY_VIEW);
+            last_state = STATE_CITY_VIEW;
         } else if (game.game_state == STATE_HUMAN_VIEW) {
-            draw_human_view(&game);
-        } else if (game.game_state == STATE_MENU) {
-            draw_help_screen();
-            /* Wait for F1 or ESC to exit help */
-            while (kbhit()) getch();
-            while (1) {
-                if (kbhit()) {
-                    int k = getch();
-                    if (k == 0 || k == 0xE0) {
-                        k = getch();
-                        if (k == 59) break; /* F1 */
-                    } else if (k == 27) {
-                        break; /* ESC */
-                    }
-                }
-                delay(50);
-            }
-            game.game_state = STATE_CITY_VIEW;
-            first_render = 1; /* Force full redraw when returning */
-        } else if (game.game_state == STATE_ABOUT) {
-            draw_about_screen(&game);
-            /* Wait for any key to dismiss */
-            while (kbhit()) getch();
-            while (1) {
-                if (kbhit()) {
-                    int k = getch();
-                    if (k == 0 || k == 0xE0) getch(); /* consume extended */
-                    break;
-                }
-                delay(50);
-            }
-            game.game_state = STATE_CITY_VIEW;
-            first_render = 1;
-        } else if (game.game_state == STATE_BUDGET) {
-            /* Budget screen with department funding controls */
-            {
-                unsigned char budget_dept = 0; /* 0=tax, 1=police, 2=fire, 3=health, 4=education */
-                draw_budget_screen(&game);
-                while (kbhit()) getch();
-                while (1) {
-                    if (kbhit()) {
-                        int k = getch();
-                        unsigned char *fund_ptr = NULL;
-                        if (k == 0 || k == 0xE0) {
-                            getch(); /* consume extended */
-                        } else if (k == 27 || k == 13) {
-                            break;
-                        } else if (k == 't' || k == 'T') {
-                            budget_dept = 0;
-                        } else if (k == '1') {
-                            budget_dept = 1;
-                        } else if (k == '2') {
-                            budget_dept = 2;
-                        } else if (k == '3') {
-                            budget_dept = 3;
-                        } else if (k == '4') {
-                            budget_dept = 4;
-                        } else if (k == '+' || k == '=') {
-                            if (budget_dept == 0) {
-                                if (game.city_tax < 20) game.city_tax++;
-                            } else {
-                                switch (budget_dept) {
-                                    case 1: fund_ptr = &game.fund_police; break;
-                                    case 2: fund_ptr = &game.fund_fire; break;
-                                    case 3: fund_ptr = &game.fund_health; break;
-                                    case 4: fund_ptr = &game.fund_education; break;
-                                }
-                                if (fund_ptr && *fund_ptr < 100)
-                                    *fund_ptr = (*fund_ptr <= 90) ? *fund_ptr + 10 : 100;
-                            }
-                            draw_budget_screen(&game);
-                        } else if (k == '-' || k == '_') {
-                            if (budget_dept == 0) {
-                                if (game.city_tax > 0) game.city_tax--;
-                            } else {
-                                switch (budget_dept) {
-                                    case 1: fund_ptr = &game.fund_police; break;
-                                    case 2: fund_ptr = &game.fund_fire; break;
-                                    case 3: fund_ptr = &game.fund_health; break;
-                                    case 4: fund_ptr = &game.fund_education; break;
-                                }
-                                if (fund_ptr && *fund_ptr >= 10)
-                                    *fund_ptr -= 10;
-                                else if (fund_ptr)
-                                    *fund_ptr = 0;
-                            }
-                            draw_budget_screen(&game);
-                        }
-                    }
-                    delay(50);
-                }
-            }
-            /* If newspaper pending, show it next; otherwise return to city */
-            if (game.pending_newspaper) {
-                game.pending_newspaper = 0;
-                game.game_state = STATE_NEWSPAPER;
-            } else {
-                game.game_state = STATE_CITY_VIEW;
-            }
-            first_render = 1;
-        } else if (game.game_state == STATE_NEWSPAPER) {
-            unsigned int news_timer = 0;
-            draw_newspaper(&game);
-            while (kbhit()) getch();
-            while (1) {
-                if (kbhit()) {
-                    int k = getch();
-                    if (k == 0 || k == 0xE0) getch();
-                    break;
-                }
-                delay(50);
-                news_timer += 50;
-                if (news_timer >= 60000) break; /* 60 second auto-dismiss */
-            }
-            /* If budget pending, show it next */
-            if (game.pending_budget) {
-                game.pending_budget = 0;
-                game.game_state = STATE_BUDGET;
-            } else {
-                game.game_state = STATE_CITY_VIEW;
-            }
-            first_render = 1;
-        } else if (game.game_state == STATE_FILE_BROWSER) {
-            draw_file_browser(&game);
-            while (kbhit()) getch();
-            while (1) {
-                if (kbhit()) {
-                    int k = getch();
-                    if (k == 0 || k == 0xE0) {
-                        k = getch();
-                        if (game.save_naming) {
-                            /* ignore extended keys while typing */
-                        } else if (k == 72) { /* Up */
-                            if (game.save_slot > 0) game.save_slot--;
-                            draw_file_browser(&game);
-                        } else if (k == 80) { /* Down */
-                            if (game.save_slot < 18) game.save_slot++;
-                            draw_file_browser(&game);
-                        }
-                    } else if (k == 27) { /* ESC */
-                        if (game.save_naming) {
-                            game.save_naming = 0;
-                            draw_file_browser(&game);
-                        } else {
-                            game.game_state = STATE_CITY_VIEW;
-                            break;
-                        }
-                    } else if (k == 13) { /* Enter */
-                        if (game.save_naming) {
-                            /* Confirm save */
-                            char fname[16];
-                            game.save_input[game.save_input_len] = '\0';
-                            sprintf(fname, "CITYSIM.S%02d", game.save_slot + 1);
-                            save_game(&game, fname, game.save_input);
-                            game.game_state = STATE_CITY_VIEW;
-                            break;
-                        } else if (game.save_mode == 0) {
-                            /* Save: enter naming mode */
-                            int si;
-                            game.save_naming = 1;
-                            /* Pre-fill with existing name if any */
-                            if (game.save_exists[game.save_slot]) {
-                                for (si = 0; si < 25 && game.save_names[game.save_slot][si]; si++)
-                                    game.save_input[si] = game.save_names[game.save_slot][si];
-                                game.save_input[si] = '\0';
-                                game.save_input_len = (unsigned char)si;
-                            } else {
-                                game.save_input[0] = '\0';
-                                game.save_input_len = 0;
-                            }
-                            draw_file_browser(&game);
-                        } else {
-                            /* Load: load selected slot */
-                            if (game.save_exists[game.save_slot]) {
-                                char fname[16];
-                                sprintf(fname, "CITYSIM.S%02d", game.save_slot + 1);
-                                if (load_game(&game, fname)) {
-                                    game.game_state = STATE_CITY_VIEW;
-                                    break;
-                                }
-                            }
-                        }
-                    } else if (game.save_naming) {
-                        /* Text input for save name */
-                        if (k == 8) { /* Backspace */
-                            if (game.save_input_len > 0) {
-                                game.save_input_len--;
-                                game.save_input[game.save_input_len] = '\0';
-                            }
-                            draw_file_browser(&game);
-                        } else if (k >= 32 && k <= 126 && game.save_input_len < 25) {
-                            game.save_input[game.save_input_len] = (char)k;
-                            game.save_input_len++;
-                            game.save_input[game.save_input_len] = '\0';
-                            draw_file_browser(&game);
-                        }
-                    }
-                }
-                delay(50);
-            }
-            first_render = 1;
-        } else if (game.game_state == STATE_SPLASH) {
-            /* New Game from menu — re-enter splash/difficulty flow */
-            unsigned int entropy = 0;
-            draw_splash_screen();
-            while (kbhit()) getch();
-            while (1) {
-                entropy++;
-                if (kbhit()) {
-                    int sk = getch();
-                    if (sk == '1') {
-                        init_game(&game);
-                        draw_difficulty_screen();
-                        while (1) {
-                            entropy++;
-                            if (kbhit()) {
-                                int dk = getch();
-                                if (dk == '1') { game.difficulty = DIFFICULTY_EASY;   break; }
-                                if (dk == '2') { game.difficulty = DIFFICULTY_MEDIUM; break; }
-                                if (dk == '3') { game.difficulty = DIFFICULTY_HARD;   break; }
-                            }
-                            delay(50);
-                        }
-                        generate_terrain(&game, entropy);
-                        game.game_state = STATE_CITY_VIEW;
-                        break;
-                    } else if (sk == '2') {
-                        init_game(&game);
-                        generate_terrain(&game, entropy);
-                        game.save_mode = 1;
-                        game.save_slot = 0;
-                        game.save_naming = 0;
-                        scan_save_slots(&game);
-                        game.game_state = STATE_FILE_BROWSER;
-                        break;
-                    } else if (sk == '3' || sk == 27) {
-                        game.game_state = STATE_CITY_VIEW;
-                        break;
-                    }
-                }
-                delay(50);
-            }
-            first_render = 1;
+            if (last_state != STATE_HUMAN_VIEW || human_time != game.game_time)
+                draw_human_view(&game, last_state != STATE_HUMAN_VIEW);
+            human_time = game.game_time;
+            last_state = STATE_HUMAN_VIEW;
         }
 
-        /* Small delay to control frame rate */
-        delay(50);
+        wait_frame();
+        game.play_ticks += BIOS_TICKS - last_tick;
+        last_tick = BIOS_TICKS;
     }
-
-    /* Return to text mode */
-    set_text_mode();
-
-    printf("Thanks for playing CitySim!\n");
-    printf("Final Statistics:\n");
-    printf("  Population: %u\n", game.population);
-    printf("  Funds: $%ld\n", game.funds);
-    printf("  Days Played: %u\n", game.game_day);
-
-    return 0;
 }
